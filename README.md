@@ -33,6 +33,9 @@ pi install npm:pi-hermes-memory
 # Backfill older Markdown memories into SQLite search (optional)
 /memory-sync-markdown
 
+# Deduplicate memory (knowledge-preserving; preview is read-only)
+/memory-cleanup
+
 # Learn how to use it
 /learn-memory-tool
 ```
@@ -400,6 +403,7 @@ This means skills build up naturally over time without you having to ask.
 | `/memory-switch-project` | List all project memories and their entry counts |
 | `/memory-index-sessions` | Import past Pi sessions into the search database |
 | `/memory-sync-markdown` | Backfill Markdown memories into the SQLite search store |
+| `/memory-cleanup` | Preview/apply dedup only (exact repeats need no model; at most 25 fresh semantic checks per run; validated judgments are cached by content and scope; uncertain entries stay untouched; `apply` runs up to 3 passes) |
 | `/memory-preview-context` | Preview the memory policy or legacy memory blocks appended to the system prompt |
 | `/learn-memory-tool` | Skill that teaches users how to use the memory system |
 
@@ -513,6 +517,8 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `consolidationTimeoutMs` | `180000` | Maximum time in milliseconds for a consolidation run (auto and `/memory-consolidate` alike). Configured values are used verbatim; a consolidation pays child-process boot plus a full LLM turn, so values below the default are frequently killed mid-run and log a warning at startup |
 | `consolidationChunking` | `false` | Enables chunked subprocess consolidation: entries above `consolidationChunkChars` are consolidated in bounded rounds sharing one overall time budget, stopping at the target's capacity goal. Off by default — the legacy single-shot behavior applies until enabled. Has no effect on the direct (in-process) transport. When a single-shot run times out on an oversized store, the error names this key as the remedy |
 | `consolidationChunkChars` | `4000` | Prompt budget (chars) per chunked consolidation round. Minimum 500; smaller values are ignored |
+| `usageHitTrackingEnabled` | `true` | Record `memory_search` recalls per entry (`hit_count` / `last_hit_at` on the SQLite mirror). Recording is invisible — it changes no prompt, ranking, or result; the counters feed consolidation usage signals and the `/memory-insights` usage section. Vault fallback results are never counted |
+| `consolidationUsageSignals` | `true` | Feed recorded recalls into consolidation prompts as a bounded "Usage Signals" section (top 20 recalled entries by count + capped never-recalled list, tie-breaker guidance only). Inert until at least one presented entry has actually been recalled — stores without tracking history keep byte-identical prompts |
 | `correctionDetection` | `true` | Detect user corrections and save immediately |
 | `correctionStrongPatterns` | unset | Optional case-insensitive regex sources replacing strong correction patterns; omitted preserves defaults, invalid entries are ignored |
 | `correctionWeakPatterns` | unset | Optional case-insensitive regex sources replacing weak correction patterns; omitted preserves defaults, invalid entries are ignored |

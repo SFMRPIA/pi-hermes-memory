@@ -22,11 +22,14 @@ import { PROMOTION_PROMPT, ENTRY_DELIMITER, DEFAULT_VAULT_PROMOTE_THRESHOLD } fr
 import type { MemoryConfig } from "../types.js";
 import { execChildPrompt } from "./pi-child-process.js";
 import { ensureVault, vaultConfigured, todayStr } from "./vault-notes.js";
+import { registerJob, unregisterJob } from "../store/maintenance-coordinator.js";
 
 export interface PromotionResult {
   promoted: number;
   removed: number;
   error?: string;
+  /** True when the run was refused because memory maintenance (cleanup) is active. */
+  maintenanceDeferred?: boolean;
 }
 
 type Target = "memory" | "user" | "failure";
@@ -137,7 +140,16 @@ function scheduleIfOverThreshold(
   const key = `${project ? "project:" : ""}${target}`;
   if (pending.has(key)) return;
   pending.add(key);
-  void runVaultPromotion(pi, store, target, config, project).finally(() => pending.delete(key));
+  // Best-effort background work: a promotion failure (e.g. a per-file
+  // mutation lock timeout) must never surface as an unhandled rejection —
+  // that crashes pi via uncaughtException.
+  runVaultPromotion(pi, store, target, config, project)
+    .catch((error) => {
+      console.warn(
+        `[vault-promotion] background promotion failed (entries kept): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    })
+    .finally(() => pending.delete(key));
 }
 
 /**
@@ -145,6 +157,24 @@ function scheduleIfOverThreshold(
  * files, then removes promoted entries from hot memory.
  */
 export async function runVaultPromotion(
+  pi: ExtensionAPI,
+  store: MemoryStore,
+  target: Target,
+  config: MemoryConfig,
+  project = false,
+): Promise<PromotionResult> {
+  // Maintenance job registration: cleanup's drain step waits for this id, and
+  // new promotion runs are refused while maintenance is active.
+  const job = await registerJob("vault-promotion");
+  if (!job.ok) return { promoted: 0, removed: 0, maintenanceDeferred: true };
+  try {
+    return await runVaultPromotionInner(pi, store, target, config, project);
+  } finally {
+    await unregisterJob(job.id);
+  }
+}
+
+async function runVaultPromotionInner(
   pi: ExtensionAPI,
   store: MemoryStore,
   target: Target,
@@ -191,6 +221,7 @@ export async function runVaultPromotion(
     }, {
       timeoutMs: config.consolidationTimeoutMs,
       retryWithoutOverrides: true,
+      toolMode: "none",
     });
   } catch (err) {
     return { promoted: 0, removed: 0, error: `Promotion child failed: ${String(err).slice(0, 200)}` };
@@ -242,11 +273,29 @@ export async function runVaultPromotion(
   }
 
   // Phase 2: remove promoted entries — only after vault writes succeeded.
+  // A failed removal (e.g. per-file mutation lock timeout while another writer
+  // holds MEMORY.md) must NOT reject: copy-then-remove ordering means the
+  // knowledge is already safe in the vault, so we stop removing and report
+  // partial counts. Leftover entries stay in hot memory (duplicate knowledge
+  // at worst, never data loss).
   let removedCount = 0;
+  let removalError: string | null = null;
   for (const text of remove) {
     if (typeof text !== "string" || !text.trim()) continue;
-    const r = await store.remove(target, text.trim());
-    if (r.success) removedCount++;
+    try {
+      const r = await store.remove(target, text.trim());
+      if (r.success) removedCount++;
+    } catch (error) {
+      removalError = error instanceof Error ? error.message : String(error);
+      break;
+    }
+  }
+  if (removalError) {
+    return {
+      promoted: promotedCount,
+      removed: removedCount,
+      error: `Removal interrupted (${removalError}); remaining entries left in hot memory.`,
+    };
   }
 
   return { promoted: promotedCount, removed: removedCount };

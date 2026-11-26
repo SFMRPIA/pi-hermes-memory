@@ -14,6 +14,7 @@ import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 
 
 import { MemoryStore } from "../../src/store/memory-store.js";
+import { maintenanceStatePath } from "../../src/store/maintenance-coordinator.js";
 import {
   ENTRY_DELIMITER,
   DEFAULT_MEMORY_CHAR_LIMIT,
@@ -1790,6 +1791,179 @@ describe("MemoryStore", { concurrency: 1 }, () => {
   });
 });
 
+describe("MemoryStore.applyCleanupActions", { concurrency: 1 }, () => {
+  async function makeFixture(initialTexts: string[]) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-cleanup-apply-"));
+    const memoryDir = root;
+    const maintenanceDir = path.join(root, "maintenance");
+    const previousMaintenanceDir = process.env.PI_HERMES_MAINTENANCE_STATE_DIR;
+    process.env.PI_HERMES_MAINTENANCE_STATE_DIR = maintenanceDir;
+    try {
+      const store = new MemoryStore(makeConfig({ memoryDir }));
+      await store.loadFromDisk();
+      for (const text of initialTexts) {
+        const result = await store.add("memory", text);
+        assert.equal(result.success, true);
+      }
+      const inventory = await store.readInventory("memory");
+      const fingerprint = await store.storeFingerprint("memory");
+      return {
+        root,
+        memoryDir,
+        store,
+        inventory,
+        fingerprint,
+        async begin(ownerToken: string) {
+          await fs.mkdir(maintenanceDir, { recursive: true });
+          const now = new Date().toISOString();
+          await fs.writeFile(maintenanceStatePath(), JSON.stringify({
+            version: 1,
+            maintenance: {
+              version: 1,
+              phase: "cleaning",
+              owner: { pid: process.pid, token: ownerToken, startedAt: now },
+              scopes: ["memory"],
+              originalState: null,
+              backupDir: null,
+              progress: null,
+              recoveryReason: null,
+              updatedAt: now,
+            },
+            jobs: [],
+          }), "utf-8");
+        },
+        async dispose() {
+          if (previousMaintenanceDir === undefined) delete process.env.PI_HERMES_MAINTENANCE_STATE_DIR;
+          else process.env.PI_HERMES_MAINTENANCE_STATE_DIR = previousMaintenanceDir;
+          await fs.rm(root, { recursive: true, force: true });
+        },
+      };
+    } catch (error) {
+      if (previousMaintenanceDir === undefined) delete process.env.PI_HERMES_MAINTENANCE_STATE_DIR;
+      else process.env.PI_HERMES_MAINTENANCE_STATE_DIR = previousMaintenanceDir;
+      await fs.rm(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  it("applies a dedup-only batch and preserves keeper bytes and metadata", async () => {
+    const fixture = await makeFixture(["First distinct fact.", "Second distinct fact."]);
+    try {
+      const [keep, remove] = fixture.inventory;
+      await fixture.begin("cleanup-owner");
+      const result = await fixture.store.applyCleanupActions("memory", "cleanup-owner", fixture.fingerprint, [{
+        keep: { index: keep.index, hash: keep.hash },
+        remove: [{ index: remove.index, hash: remove.hash }],
+      }]);
+      assert.equal(result.success, true);
+      const after = await fixture.store.readInventory("memory");
+      assert.deepEqual(after.map((entry) => entry.text), [keep.text]);
+      assert.equal(after[0].raw, keep.raw, "the surviving entry must remain byte-for-byte unchanged");
+      assert.equal(after[0].created, keep.created);
+      assert.equal(after[0].lastReferenced, keep.lastReferenced);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("rejects a stale fingerprint without overwriting external disk content", async () => {
+    const fixture = await makeFixture(["First fact.", "Second fact."]);
+    try {
+      const [keep, remove] = fixture.inventory;
+      const memoryPath = path.join(fixture.memoryDir, MEMORY_FILE);
+      await fs.appendFile(memoryPath, ENTRY_DELIMITER + failureEntry("External fact."));
+      const diskBefore = await readRaw(memoryPath);
+      await fixture.begin("cleanup-owner");
+      const result = await fixture.store.applyCleanupActions("memory", "cleanup-owner", fixture.fingerprint, [{
+        keep: { index: keep.index, hash: keep.hash },
+        remove: [{ index: remove.index, hash: remove.hash }],
+      }]);
+      assert.equal(result.success, false);
+      assert.equal(await readRaw(memoryPath), diskBefore);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("rejects a wrong maintenance owner without changing the store", async () => {
+    const fixture = await makeFixture(["First fact.", "Second fact."]);
+    try {
+      const [keep, remove] = fixture.inventory;
+      await fixture.begin("actual-owner");
+      const before = await readRaw(path.join(fixture.memoryDir, MEMORY_FILE));
+      const result = await fixture.store.applyCleanupActions("memory", "wrong-owner", fixture.fingerprint, [{
+        keep: { index: keep.index, hash: keep.hash },
+        remove: [{ index: remove.index, hash: remove.hash }],
+      }]);
+      assert.equal(result.success, false);
+      assert.equal(result.maintenanceDeferred, true);
+      assert.equal(await readRaw(path.join(fixture.memoryDir, MEMORY_FILE)), before);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("rejects a stale entry hash without partially applying the batch", async () => {
+    const fixture = await makeFixture(["First fact.", "Second fact.", "Third fact."]);
+    try {
+      const [first, second, third] = fixture.inventory;
+      await fixture.begin("cleanup-owner");
+      const memoryPath = path.join(fixture.memoryDir, MEMORY_FILE);
+      const before = await readRaw(memoryPath);
+      const result = await fixture.store.applyCleanupActions("memory", "cleanup-owner", fixture.fingerprint, [{
+        keep: { index: first.index, hash: first.hash },
+        remove: [{ index: second.index, hash: second.hash }],
+      }, {
+        keep: { index: third.index, hash: third.hash },
+        remove: [{ index: second.index, hash: "0".repeat(64) }],
+      }]);
+      assert.equal(result.success, false);
+      assert.equal(await readRaw(memoryPath), before);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("rejects overlapping actions without partially applying the batch", async () => {
+    const fixture = await makeFixture(["First fact.", "Second fact.", "Third fact."]);
+    try {
+      const [first, second, third] = fixture.inventory;
+      await fixture.begin("cleanup-owner");
+      const memoryPath = path.join(fixture.memoryDir, MEMORY_FILE);
+      const before = await readRaw(memoryPath);
+      const result = await fixture.store.applyCleanupActions("memory", "cleanup-owner", fixture.fingerprint, [{
+        keep: { index: first.index, hash: first.hash },
+        remove: [{ index: second.index, hash: second.hash }],
+      }, {
+        keep: { index: second.index, hash: second.hash },
+        remove: [{ index: third.index, hash: third.hash }],
+      }]);
+      assert.equal(result.success, false);
+      assert.equal(await readRaw(memoryPath), before);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("rejects an out-of-range entry reference without changing the store", async () => {
+    const fixture = await makeFixture(["First fact.", "Second fact."]);
+    try {
+      const [keep, remove] = fixture.inventory;
+      await fixture.begin("cleanup-owner");
+      const memoryPath = path.join(fixture.memoryDir, MEMORY_FILE);
+      const before = await readRaw(memoryPath);
+      const result = await fixture.store.applyCleanupActions("memory", "cleanup-owner", fixture.fingerprint, [{
+        keep: { index: fixture.inventory.length, hash: keep.hash },
+        remove: [{ index: remove.index, hash: remove.hash }],
+      }]);
+      assert.equal(result.success, false);
+      assert.equal(await readRaw(memoryPath), before);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+});
+
 describe("bulk mutator external-mutation survival (#store-resurrection)", () => {
   let dir = "";
   let file = "";
@@ -1811,7 +1985,7 @@ describe("bulk mutator external-mutation survival (#store-resurrection)", () => 
 
   it("dedupeTarget() survives an external append between load and save", async () => {
     const e1 = "Fahmi never stores ssh keys or hostnames in memory; access is fresh per session." + meta("2026-08-17");
-    const e2 = "Fahmi never stores ssh keys or hostnames in memory — access is fresh per session." + meta("2026-08-17");
+    const e2 = "Fahmi never stores ssh keys or hostnames in memory; access is fresh per session." + meta("2026-08-18");
     const e3 = "Qwen family runs clean on intel arc a770; gemma freezes the pc." + meta("2026-08-17");
     await writeRaw(file, [e1, e2, e3].join(ENTRY_DELIMITER));
     const store = new MemoryStore(makeConfig({ memoryDir: dir }));
@@ -1851,7 +2025,7 @@ describe("bulk mutator external-mutation survival (#store-resurrection)", () => 
 
   it("conflict path retries once and the retried dedupe runs against disk truth", async () => {
     const e1 = "Alpha unique entry for the conflict test." + meta("2026-08-17");
-    const e2 = "Alpha unique entry for the conflict test — reworded so the near-dup check catches it." + meta("2026-08-17");
+    const e2 = "Alpha unique entry for the conflict test." + meta("2026-08-18");
     const e3 = "Beta distinct entry for the conflict test." + meta("2026-08-17");
     await writeRaw(file, [e1, e2, e3].join(ENTRY_DELIMITER));
     const store = new MemoryStore(makeConfig({ memoryDir: dir }));

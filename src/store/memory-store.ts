@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scanContent } from "./content-scanner.js";
 import { normalizeMemoryLookupText } from "./memory-lookup.js";
+import { isWriteAdmitted, registerJob, unregisterJob, MAINTENANCE_DEFERRED_MESSAGE } from "./maintenance-coordinator.js";
 import {
   ENTRY_DELIMITER,
   DEFAULT_MEMORY_CHAR_LIMIT,
@@ -29,6 +30,7 @@ import {
 import type { MemoryConfig, MemoryResult, MemorySnapshot, ConsolidationResult, MemoryCategory, MemoryOverflowStrategy } from "../types.js";
 import { AGENT_ROOT } from "../paths.js";
 import { canonicalMarkdownIdentity, withMarkdownMutationLock } from "./markdown-mutation-lock.js";
+import { registerSealAcquirer } from "./maintenance-coordinator.js";
 
 const MAX_EXTERNAL_WRITE_RETRIES = 2;
 const RECOVERY_ACTIVE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -72,6 +74,22 @@ async function tryRenameOrCopy(src: string, dest: string): Promise<void> {
 
 class ExternalMemoryWriteConflict extends Error {}
 
+/** Decoded, hash-tagged entry snapshot for cleanup planning (read-only). */
+export interface StoreInventoryEntry {
+  index: number;
+  raw: string;
+  text: string;
+  created: string;
+  lastReferenced: string;
+  project: string | null;
+  hash: string;
+}
+
+export interface CleanupActionInput {
+  keep: { index: number; hash: string };
+  remove: Array<{ index: number; hash: string }>;
+}
+
 export class MemoryStore {
   private memoryEntries: string[] = [];
   private userEntries: string[] = [];
@@ -91,7 +109,23 @@ export class MemoryStore {
   private lastConsolidationAttemptAt = new Map<"memory" | "user" | "failure", number>();
   private mutationObserver: ((target: "memory" | "user" | "failure", entries: string[]) => Promise<string | null | undefined>) | null = null;
 
-  constructor(private config: MemoryConfig) {}
+  constructor(private config: MemoryConfig) {
+    // Seal hook for beginMaintenance(): acquires all three per-target mutation
+    // locks nested (fixed order memory→user→failure) so the maintenance marker
+    // is published under them — closing the check-then-write race with
+    // runTargetMutation's isWriteAdmitted() check. Failures propagate: if the
+    // seal cannot be taken, beginMaintenance fails and no marker is written.
+    registerSealAcquirer(async () => {
+      const memoryPath = await this.resolveStoragePath("memory");
+      await withMarkdownMutationLock(memoryPath, async () => {
+        const userPath = await this.resolveStoragePath("user");
+        await withMarkdownMutationLock(userPath, async () => {
+          const failurePath = await this.resolveStoragePath("failure");
+          await withMarkdownMutationLock(failurePath, () => Promise.resolve());
+        });
+      });
+    });
+  }
 
   /**
    * Inject a consolidation function (avoids circular imports).
@@ -175,55 +209,9 @@ export class MemoryStore {
     return this.config.memoryOverflowStrategy ?? (this.config.autoConsolidate ? "auto-consolidate" : "reject");
   }
 
-  /** Deterministic normalization for near-duplicate detection (no LLM). */
-  private normalizeForDedup(text: string): string {
-    return text
-      .replace(/<!--[\s\S]*?-->/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-  }
-
-  /** Token-level Jaccard similarity over significant tokens (0..1). */
-  private similarity(a: string, b: string): number {
-    const tok = (s: string) => new Set(
-      s.split(/\s+/).map((t) => t.replace(/[^a-z0-9]/gi, "")).filter((t) => t.length > 3),
-    );
-    const ta = tok(a);
-    const tb = tok(b);
-    if (!ta.size || !tb.size) return 0;
-    let inter = 0;
-    for (const t of ta) if (tb.has(t)) inter++;
-    const union = ta.size + tb.size - inter;
-    return union ? inter / union : 0;
-  }
-
-  /** True when two entries are near-duplicates (same fact, reworded). */
-  private isNearDuplicate(a: string, b: string): boolean {
-    const na = this.normalizeForDedup(a);
-    const nb = this.normalizeForDedup(b);
-    if (na === nb) return true;
-    if (Math.min(na.length, nb.length) < 40) return false;
-    const tok = (s: string) => new Set(
-      s.split(/\s+/).map((t) => t.replace(/[^a-z0-9]/gi, "")).filter((t) => t.length > 3),
-    );
-    const ta = tok(na);
-    const tb = tok(nb);
-    if (!ta.size || !tb.size) return false;
-    const [small, large] = ta.size <= tb.size ? [ta, tb] : [tb, ta];
-    let inter = 0;
-    for (const t of small) if (large.has(t)) inter++;
-    // A reworded copy keeps most of the original's significant tokens: if >=80%
-    // of the shorter entry's tokens appear in the longer, they are duplicates.
-    return inter / small.size >= 0.8;
-  }
-
   /**
-   * Deterministically collapse duplicate entries in a target store (keeps the
-   * FIRST occurrence, preserves order) and persists. Returns count removed.
-   * Rejects entries that are normalized-equal OR near-duplicates (reworded
-   * copies) of any already-kept entry — the exact case the consolidation storm
-   * produces. O(n²) but stores are small and this is consolidation/add-time only.
+   * Deterministically remove only exact decoded-text repeats in the same project
+   * scope. Similarity is candidate evidence, never permission to delete.
    */
   async dedupeTarget(target: "memory" | "user" | "failure"): Promise<number> {
     let removed = 0;
@@ -238,17 +226,20 @@ export class MemoryStore {
     await this.syncTargetFromDiskIfChanged(target);
     const entries = this.entriesFor(target);
     const kept: string[] = [];
-    const keptNorms: string[] = [];
+    const seen = new Set<string>();
     let removed = 0;
     for (const entry of entries) {
       const decoded = this.decodeEntry(entry);
-      const norm = this.normalizeForDedup(decoded.text);
-      const duplicate = norm !== "" && keptNorms.some((k) => this.isNearDuplicate(k, norm));
-      if (duplicate) {
+      if (decoded.text === "") {
+        kept.push(entry);
+        continue;
+      }
+      const key = JSON.stringify([decoded.project ?? null, decoded.text]);
+      if (seen.has(key)) {
         removed++;
         continue;
       }
-      if (norm !== "") keptNorms.push(norm);
+      seen.add(key);
       kept.push(entry);
     }
     if (removed > 0) {
@@ -271,6 +262,94 @@ export class MemoryStore {
       return { success: true };
     });
     return squeezed;
+  }
+
+  /**
+   * Read-only inventory of decoded entries for cleanup planning (Task 4).
+   * NO mutation, NO maintenance gating (reads stay available during
+   * maintenance by design). Each entry carries its position, decoded fields
+   * and a sha256 content hash that later apply steps re-verify against
+   * before touching anything (staleness guard).
+   */
+  async readInventory(target: "memory" | "user" | "failure"): Promise<StoreInventoryEntry[]> {
+    await this.syncTargetFromDiskIfChanged(target);
+    return this.entriesFor(target).map((raw, index) => {
+      const decoded = this.decodeEntry(raw);
+      return {
+        index,
+        raw,
+        text: decoded.text,
+        created: decoded.created,
+        lastReferenced: decoded.lastReferenced,
+        project: decoded.project,
+        hash: createHash("sha256").update(raw).digest("hex"),
+      };
+    });
+  }
+
+  /** Deterministic fingerprint of a store's current raw contents. */
+  async storeFingerprint(target: "memory" | "user" | "failure"): Promise<string> {
+    await this.syncTargetFromDiskIfChanged(target);
+    return createHash("sha256")
+      .update(this.entriesFor(target).join(ENTRY_DELIMITER))
+      .digest("hex");
+  }
+
+  /** Apply one store's cleanup plan only if its complete source inventory is unchanged. */
+  async applyCleanupActions(
+    target: "memory" | "user" | "failure",
+    ownerToken: string,
+    expectedFingerprint: string,
+    actions: CleanupActionInput[],
+  ): Promise<MemoryResult> {
+    if (!actions.length) return this.successResponse(target, "No cleanup actions to apply.");
+
+    return this.runTargetMutation(target, async () => {
+      if (!ownerToken.trim()) return { success: false, error: "A maintenance owner token is required." };
+      if (!/^[a-f\d]{64}$/i.test(expectedFingerprint)) {
+        return { success: false, error: "The cleanup inventory fingerprint is invalid." };
+      }
+
+      await this.syncTargetFromDiskIfChanged(target);
+      const entries = this.entriesFor(target);
+      const currentFingerprint = createHash("sha256").update(entries.join(ENTRY_DELIMITER)).digest("hex");
+      if (currentFingerprint !== expectedFingerprint) {
+        return { success: false, error: "Cleanup inventory changed; refresh the plan before applying." };
+      }
+
+      const claimedIndices = new Set<number>();
+      const removedIndices = new Set<number>();
+      const invalidPlan = (): MemoryResult => ({ success: false, error: "Cleanup plan is invalid or stale; no changes were applied." });
+      const isReference = (value: unknown): value is { index: number; hash: string } => {
+        if (!value || typeof value !== "object") return false;
+        const ref = value as { index?: unknown; hash?: unknown };
+        return Number.isSafeInteger(ref.index) && (ref.index as number) >= 0
+          && typeof ref.hash === "string" && /^[a-f\d]{64}$/i.test(ref.hash);
+      };
+      const claim = (ref: { index: number; hash: string }): boolean => {
+        if (ref.index >= entries.length || claimedIndices.has(ref.index)) return false;
+        const actualHash = createHash("sha256").update(entries[ref.index]).digest("hex");
+        if (actualHash !== ref.hash) return false;
+        claimedIndices.add(ref.index);
+        return true;
+      };
+
+      for (const action of actions) {
+        if (!action || !isReference(action.keep) || !Array.isArray(action.remove) || action.remove.length === 0) {
+          return invalidPlan();
+        }
+        if (!claim(action.keep)) return invalidPlan();
+        for (const ref of action.remove) {
+          if (!isReference(ref) || !claim(ref)) return invalidPlan();
+          removedIndices.add(ref.index);
+        }
+      }
+
+      const nextEntries = entries.filter((_entry, index) => !removedIndices.has(index));
+      this.setEntries(target, nextEntries);
+      await this.saveToDisk(target);
+      return this.successResponse(target, "Cleanup actions applied.");
+    }, ownerToken);
   }
 
   private async squeezeUnlocked(target: "memory" | "user" | "failure"): Promise<number> {
@@ -378,35 +457,15 @@ export class MemoryStore {
     const entries = this.entriesFor(target);
     const limit = this.charLimit(target);
 
-    // Check for duplicate — strip metadata from existing entries before comparing
+    // Exact repeats are no-ops only inside the same scope. Similar wording is
+    // preserved for the weekly planner instead of being guessed redundant here.
     const normalizedProject = project?.trim() || null;
     const duplicate = entries.some((entry) => {
       const decoded = this.decodeEntry(entry);
-      return decoded.text === content
-        && (target !== "failure" || decoded.project === normalizedProject);
+      return decoded.text === content && (decoded.project ?? null) === normalizedProject;
     });
     if (duplicate) {
       return this.successResponse(target, "Entry already exists (no duplicate added).");
-    }
-
-    // Near-duplicate: same fact, slightly reworded. Merge deterministically by
-    // keeping the more complete copy — replace the existing entry if the new
-    // one is longer, otherwise skip. No LLM, prevents storm-style bloat at the
-    // source (the exact-match above only caught byte-identical copies).
-    const nearDupIndex = entries.findIndex((entry) => {
-      const decoded = this.decodeEntry(entry);
-      if (target === "failure" && decoded.project !== normalizedProject) return false;
-      return this.isNearDuplicate(decoded.text, content);
-    });
-    if (nearDupIndex !== -1) {
-      const existing = this.decodeEntry(entries[nearDupIndex]);
-      if (content.length > existing.text.length) {
-        const today = new Date().toISOString().split("T")[0];
-        entries[nearDupIndex] = this.encodeEntry(content, today, today, project ?? existing.project ?? undefined);
-        this.setEntries(target, entries);
-        await this.saveToDisk(target);
-      }
-      return this.successResponse(target, "Merged with existing similar entry.");
     }
 
     // Encode metadata: both dates = today
@@ -880,9 +939,17 @@ export class MemoryStore {
   private async runTargetMutation(
     target: "memory" | "user" | "failure",
     mutation: () => Promise<MemoryResult>,
+    ownerToken?: string,
   ): Promise<MemoryResult> {
     const storagePath = await this.resolveStoragePath(target);
     return withMarkdownMutationLock(storagePath, async () => {
+      // Hard write gate: while cleanup maintenance holds the store, ordinary
+      // mutations are refused (not queued). Checked inside the mutation lock so
+      // a beginMaintenance() that starts after this check still seals us out —
+      // beginMaintenance takes the same per-target markdown lock first.
+      if (!(await isWriteAdmitted(ownerToken)).admitted) {
+        return { success: false, error: MAINTENANCE_DEFERRED_MESSAGE, maintenanceDeferred: true } as MemoryResult;
+      }
       for (let attempt = 0; ; attempt++) {
         try {
           const result = await mutation();
