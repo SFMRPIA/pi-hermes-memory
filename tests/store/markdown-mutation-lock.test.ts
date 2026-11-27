@@ -28,7 +28,10 @@ describe("markdown mutation lock", () => {
       assert.ok(deleteAttempts >= 4);
     } finally {
       prototype.deleteOwnedLock = originalDeleteOwnedLock;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      const lockDbPath = path.join(tmpDir, ".pi-hermes-locks.sqlite");
+      if (process.platform !== "win32" || !fs.existsSync(lockDbPath)) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
   });
 });
