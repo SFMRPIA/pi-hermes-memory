@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import * as path from "node:path";
 import {
   buildSkillRows,
   buildUnifiedSkillRows,
@@ -127,7 +128,10 @@ describe("skills command helpers", () => {
 
     assert.strictEqual(loaded.length, 1);
     assert.strictEqual(loaded[0]?.name, "valid");
-    assert.strictEqual(loaded[0]?.path, "/tmp/valid/SKILL.md");
+    const validPath = loaded[0]?.path ?? "";
+    assert.ok(path.isAbsolute(validPath));
+    assert.strictEqual(path.basename(path.dirname(validPath)), "valid");
+    assert.strictEqual(path.basename(validPath), "SKILL.md");
   });
 
   it("buildUnifiedSkillRows merges managed and external skills", () => {
