@@ -49,6 +49,20 @@ describe('memory sqlite sync + markdown backfill', () => {
 
   afterEach(() => {
     dbManager.close();
+    const lockDbRoots = [
+      tmpDir,
+      agentRoot,
+      globalDir,
+      path.join(agentRoot, 'projects-memory'),
+      path.join(agentRoot, 'pi-hermes-memory'),
+    ];
+    if (
+      process.platform === 'win32'
+      && lockDbRoots.some((root) => fs.existsSync(path.join(root, '.pi-hermes-locks.sqlite')))
+    ) {
+      // AtomicLockCoordinator keeps this SQLite handle open until process exit.
+      return;
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
