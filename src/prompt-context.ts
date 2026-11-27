@@ -3,23 +3,35 @@ import type { MemoryConfig } from "./types.js";
 import type { MemoryStore } from "./store/memory-store.js";
 import type { StandingInstructions } from "./store/standing-instructions.js";
 
-type MemoryPolicyConfig = Pick<MemoryConfig, "memoryPolicyStyle" | "memoryPolicyCustomText">;
+type MemoryPolicyConfig = Pick<MemoryConfig, "memoryPolicyStyle" | "memoryPolicyCustomText" | "skillsEnabled">;
+
+function withoutSkillGuidance(prompt: string): string {
+  return prompt
+    .split("\n\n")
+    .filter((section) => !section.startsWith("Procedural skills:\n") && !section.startsWith("Use the skill_manage tool"))
+    .map((section) => section.split("\n").filter((line) => !line.startsWith("- skill_manage:")).join("\n"))
+    .join("\n\n");
+}
+
+function builtInPolicyPrompt(prompt: string, skillsEnabled?: boolean): string {
+  return skillsEnabled === false ? withoutSkillGuidance(prompt) : prompt;
+}
 
 export function resolveMemoryPolicyPrompt(config: MemoryPolicyConfig): string {
   const style = config.memoryPolicyStyle ?? "full";
 
   switch (style) {
     case "compact":
-      return MEMORY_POLICY_PROMPT_COMPACT;
+      return builtInPolicyPrompt(MEMORY_POLICY_PROMPT_COMPACT, config.skillsEnabled);
     case "custom":
       return config.memoryPolicyCustomText && config.memoryPolicyCustomText.trim().length > 0
         ? config.memoryPolicyCustomText
-        : MEMORY_POLICY_PROMPT_COMPACT;
+        : builtInPolicyPrompt(MEMORY_POLICY_PROMPT_COMPACT, config.skillsEnabled);
     case "none":
       return "";
     case "full":
     default:
-      return MEMORY_POLICY_PROMPT;
+      return builtInPolicyPrompt(MEMORY_POLICY_PROMPT, config.skillsEnabled);
   }
 }
 
@@ -31,7 +43,7 @@ export function resolveMemoryPolicyPrompt(config: MemoryPolicyConfig): string {
  * operative directive rather than as recalled context.
  */
 export async function buildPromptContext(
-  config: Pick<MemoryConfig, "memoryMode" | "memoryPolicyStyle" | "memoryPolicyCustomText">,
+  config: Pick<MemoryConfig, "memoryMode" | "memoryPolicyStyle" | "memoryPolicyCustomText" | "skillsEnabled">,
   store: MemoryStore,
   projectStore: MemoryStore | null,
   projectName: string,

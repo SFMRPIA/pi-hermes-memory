@@ -42,6 +42,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.llmThinkingOverride, undefined);
     assert.strictEqual(config.standingInstructionsEnabled, true);
     assert.strictEqual(config.quickCheckOnOpen, true);
+    assert.strictEqual(config.skillsEnabled, true);
     assert.deepStrictEqual(config.sessionIndexExclude, []);
   });
 
@@ -475,6 +476,22 @@ describe("loadConfig", () => {
     assert.strictEqual(config.correctionWeakPatterns, undefined);
     assert.strictEqual(config.correctionNegativePatterns, undefined);
     assert.strictEqual(config.correctionDirectiveWords, undefined);
+  });
+
+  it("accepts explicit skillsEnabled boolean overrides", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const enabled of [true, false]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ skillsEnabled: enabled }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).skillsEnabled, enabled);
+    }
+  });
+
+  it("ignores null, string, and numeric skillsEnabled values", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of [null, "false", 1]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ skillsEnabled: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).skillsEnabled, true);
+    }
   });
 });
 

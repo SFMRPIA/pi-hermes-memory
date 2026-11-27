@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Configurable procedural-skill integration** (`skillsEnabled`, default `true`; upstream [#309](https://github.com/chandra447/pi-hermes-memory/pull/309)): setting it to `false` disables automatic skill tooling, discovery, migration, and root creation while keeping `/memory-skills` available.
 - **`sessionIndexExclude`** (upstream [#223](https://github.com/chandra447/pi-hermes-memory/pull/223)): skip selected first-level project directories during session discovery and indexing, with exact-name and `*` wildcard matching.
 
 ### Fixed

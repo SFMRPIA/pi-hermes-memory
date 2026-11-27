@@ -11,7 +11,9 @@ import * as path from "node:path";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryStore } from "../../src/store/memory-store.js";
-import { ENTRY_DELIMITER } from "../../src/constants.js";
+import { ENTRY_DELIMITER, MEMORY_POLICY_PROMPT, MEMORY_POLICY_PROMPT_COMPACT } from "../../src/constants.js";
+import { buildPromptContext, resolveMemoryPolicyPrompt } from "../../src/prompt-context.js";
+import type { StandingInstructions } from "../../src/store/standing-instructions.js";
 import type { MemoryConfig } from "../../src/types.js";
 
 // ─── Test config ───
@@ -194,5 +196,50 @@ describe("system prompt injection", () => {
     assert.ok(prompt.includes("\n\n" + separator), "blocks should be separated by double newline");
 
     await clearFiles();
+  });
+});
+
+describe("skillsEnabled memory policy prompt", () => {
+  it("preserves both built-in policies when skills are enabled", () => {
+    assert.strictEqual(
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "full", skillsEnabled: true }),
+      MEMORY_POLICY_PROMPT,
+    );
+    assert.strictEqual(
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "compact", skillsEnabled: true }),
+      MEMORY_POLICY_PROMPT_COMPACT,
+    );
+  });
+
+  it("removes skill guidance only from disabled built-in policies", () => {
+    const disabledPrompts = [
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "full", skillsEnabled: false }),
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "compact", skillsEnabled: false }),
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "custom", memoryPolicyCustomText: "  ", skillsEnabled: false }),
+    ];
+    for (const prompt of disabledPrompts) {
+      assert.doesNotMatch(prompt, /skill_manage|Procedural skills/i);
+    }
+  });
+
+  it("keeps nonblank custom policy text byte-identical when skills are disabled", () => {
+    const custom = "  Keep skill_manage exactly.\r\nProcedural skills: custom copy.\n";
+    assert.strictEqual(
+      resolveMemoryPolicyPrompt({ memoryPolicyStyle: "custom", memoryPolicyCustomText: custom, skillsEnabled: false }),
+      custom,
+    );
+  });
+
+  it("retains standing instructions when policy style is none", async () => {
+    const standingText = "<standing-instructions>Do not call skill_manage.</standing-instructions>";
+    const standing = { formatForSystemPrompt: () => standingText } as unknown as StandingInstructions;
+    const prompt = await buildPromptContext(
+      { memoryMode: "policy-only", memoryPolicyStyle: "none", skillsEnabled: false },
+      {} as MemoryStore,
+      null,
+      "",
+      standing,
+    );
+    assert.strictEqual(prompt, standingText);
   });
 });

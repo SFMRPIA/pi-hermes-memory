@@ -478,6 +478,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
   "nudgeToolCalls": 15,
   "reviewRecentMessages": 0,
   "reviewEnabled": true,
+  "skillsEnabled": true,
   "reviewTransport": "direct",
   "memoryOverflowStrategy": "auto-consolidate",
   "autoConsolidate": true,
@@ -498,6 +499,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `memoryMode` | `policy-only` | Prompt behavior: `policy-only` injects only memory policy; `legacy-inject` restores full memory prompt injection |
 | `memoryPolicyStyle` | `full` | Policy text used in `policy-only` mode: `full` preserves the default v0.7 policy; `compact` uses shorter built-in guidance; `custom` uses `memoryPolicyCustomText`; `none` injects no policy text |
 | `memoryPolicyCustomText` | unset | Custom policy text used when `memoryPolicyStyle` is `custom`; blank or missing text falls back to `compact` |
+| `skillsEnabled` | `true` | Enables automatic `skill_manage` registration, Pi skill discovery, and startup skill migration/root creation. Set `false` to disable those integrations and built-in skill guidance; `/memory-skills` remains available and custom policy text is unchanged |
 | `memoryCharLimit` | `5000` | Max characters in MEMORY.md |
 | `userCharLimit` | `5000` | Max characters in USER.md |
 | `projectCharLimit` | `5000` | Max characters in project-scoped MEMORY.md |

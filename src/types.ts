@@ -34,6 +34,8 @@ export interface MemoryConfig {
   nudgeInterval: number;
   /** Recent conversation messages included in background review. 0 = all. Default: 0 */
   reviewRecentMessages?: number;
+  /** Enable automatic procedural skill integration. Default: true */
+  skillsEnabled?: boolean;
   /** Enable background learning loop. Default: true */
   reviewEnabled: boolean;
   /** How background review invokes the LLM. Default: direct */

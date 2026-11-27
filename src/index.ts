@@ -146,6 +146,11 @@ export default function (pi: ExtensionAPI) {
   const liveSessionIndexState: SessionLiveIndexState = { inProgress: false, promise: null };
 
   const refreshSkillProjectContext = (cwd?: string) => {
+    if (config.skillsEnabled === false) {
+      const detected = detectProjectSkills(config.projectsMemoryDir, cwd);
+      skillStore.setProjectContext(detected.name, detected.skillsDir);
+      return;
+    }
     const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd);
     return {
       name: skillStore.getProjectName(),
@@ -202,8 +207,10 @@ export default function (pi: ExtensionAPI) {
     }
 
     refreshSkillProjectContext(ctx.cwd);
-    await skillStore.migrateLegacySkills();
-    await skillStore.ensureDiscoveredRoots();
+    if (config.skillsEnabled !== false) {
+      await skillStore.migrateLegacySkills();
+      await skillStore.ensureDiscoveredRoots();
+    }
     await store.loadFromDisk();
     if (projectStore) await projectStore.loadFromDisk();
     if (standingStore) await standingStore.load();
@@ -223,7 +230,9 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
-  registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  if (config.skillsEnabled !== false) {
+    registerProjectSkillDiscoveryHandler(pi, skillStore, config.projectsMemoryDir);
+  }
 
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {
@@ -268,7 +277,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── 4. Register the skill tool ──
-  registerSkillTool(pi, skillStore);
+  if (config.skillsEnabled !== false) registerSkillTool(pi, skillStore);
 
   // ── 5. Setup background learning loop (with tool-call-aware nudge) ──
   setupBackgroundReview(pi, store, projectStore, config, {
