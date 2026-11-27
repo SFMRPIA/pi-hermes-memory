@@ -237,12 +237,22 @@ export default function (pi: ExtensionAPI) {
   // ── 2. Inject memory policy by default; legacy mode keeps full frozen memory blocks ──
   pi.on("before_agent_start", async (event, _ctx) => {
     const promptContext = await buildPromptContext(config, store, projectStore, projectName, standingStore);
+    if (!promptContext) return;
 
-    if (promptContext) {
-      return {
-        systemPrompt: event.systemPrompt + "\n\n" + promptContext,
-      };
+    // SAFETY: older Pi event typings omit this host-normalized field, so keep it unknown until runtime guards below.
+    const options = (event as unknown as { systemPromptOptions?: unknown }).systemPromptOptions;
+    if (options !== null && typeof options === "object" && "sections" in options) {
+      const structuredOptions = options as { appendSystemPrompt?: unknown };
+      const existing = structuredOptions.appendSystemPrompt;
+      structuredOptions.appendSystemPrompt = typeof existing === "string" && existing.length > 0
+        ? `${existing}\n\n${promptContext}`
+        : promptContext;
+      return;
     }
+
+    return {
+      systemPrompt: event.systemPrompt + "\n\n" + promptContext,
+    };
   });
 
   // ── 3. Register the memory tool (with project store + SQLite sync) ──
