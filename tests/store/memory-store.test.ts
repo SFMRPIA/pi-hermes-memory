@@ -545,6 +545,154 @@ describe("MemoryStore", { concurrency: 1 }, () => {
       assert.ok(raw.includes(`${TEST_MARKER} uses neovim`));
     });
 
+    it("rejects a partial replacement that drops other multiline facts", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const original = `${TEST_MARKER} fact alpha\n${TEST_MARKER} fact beta\n${TEST_MARKER} fact gamma`;
+      await store.add("memory", original);
+      await settle();
+
+      const rawBefore = await readRaw(memoryPath);
+      const entriesBefore = store.getRawEntriesForSync("memory");
+      const result = await store.replace("memory", `${TEST_MARKER} fact alpha`, `${TEST_MARKER} changed alpha`);
+
+      assert.equal(result.error, "Refusing replace: replacement omits unchanged facts from the matched entry. Include the full updated entry.");
+      assert.deepEqual(store.getRawEntriesForSync("memory"), entriesBefore);
+      assert.equal(await readRaw(memoryPath), rawBefore);
+    });
+
+    for (const { language, original, oldText, newContent } of [
+      {
+        language: "English",
+        original: "Fact A. Fact B! Fact C? Fact D; Fact E",
+        oldText: "Fact B",
+        newContent: "Changed B",
+      },
+      {
+        language: "CJK",
+        original: "事实甲。事实乙！事实丙？事实丁；事实戊",
+        oldText: "事实乙",
+        newContent: "更新乙",
+      },
+    ]) {
+      it(`rejects a partial replacement that drops ${language} one-line facts`, async () => {
+        const store = new MemoryStore(makeConfig());
+        await store.loadFromDisk();
+        await store.add("memory", original);
+        await settle();
+
+        const result = await store.replace("memory", oldText, newContent);
+
+        assert.equal(result.error, "Refusing replace: replacement omits unchanged facts from the matched entry. Include the full updated entry.");
+      });
+    }
+
+    it("allows replacing one fact while preserving the other multiline facts", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.add("memory", "fact alpha\nfact beta\nfact gamma");
+
+      const result = await store.replace(
+        "memory",
+        "fact beta",
+        "fact alpha\nupdated beta\nfact gamma",
+      );
+
+      assert.equal(result.success, true, result.error);
+      assert.ok((await readRaw(memoryPath)).includes("fact alpha\nupdated beta\nfact gamma"));
+    });
+
+    it("allows intentional replacement of the full matched entry", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const original = "fact alpha\nfact beta";
+      await store.add("memory", original);
+
+      const result = await store.replace("memory", original, "merged fact");
+
+      assert.equal(result.success, true, result.error);
+      assert.ok((await readRaw(memoryPath)).includes("merged fact"));
+    });
+
+    it("continues to replace an ordinary single-fact entry", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.add("memory", "a single fact");
+
+      const result = await store.replace("memory", "a single fact", "a one fact");
+
+      assert.equal(result.success, true, result.error);
+      assert.ok((await readRaw(memoryPath)).includes("a one fact"));
+    });
+
+    it("rejects a replacement that duplicates an existing memory body despite different metadata", async () => {
+      const store = new MemoryStore(makeConfig());
+      const original = `${TEST_MARKER} original memory fact`;
+      const duplicate = `${TEST_MARKER} duplicate memory fact`;
+      await writeRaw(memoryPath, [
+        `${original} <!-- created=2025-01-01, last=2025-01-01 -->`,
+        `${duplicate} <!-- created=2025-01-01, last=2025-01-01 -->`,
+        `${duplicate} <!-- created=2025-01-02, last=2025-01-02 -->`,
+      ].join(ENTRY_DELIMITER));
+      await store.loadFromDisk();
+
+      const rawBefore = await readRaw(memoryPath);
+      const entriesBefore = store.getRawEntriesForSync("memory");
+      const result = await store.replace("memory", original, duplicate);
+
+      assert.equal(result.error, "Replacement would create a duplicate entry.");
+      assert.deepEqual(store.getRawEntriesForSync("memory"), entriesBefore);
+      assert.equal(await readRaw(memoryPath), rawBefore);
+    });
+
+    it("allows replacing an entry with its unchanged body", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      const original = `${TEST_MARKER} unchanged memory fact`;
+      await store.add("memory", original);
+
+      const result = await store.replace("memory", original, original);
+
+      assert.equal(result.success, true);
+      assert.ok((await readRaw(memoryPath)).includes(original));
+    });
+
+    it("rejects a failure replacement duplicated in the same project", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.addFailure(`${TEST_MARKER} old failure`, { category: "correction", project: "project-a" });
+      await store.addFailure(`${TEST_MARKER} candidate failure`, { category: "correction", project: "project-a" });
+      await settle();
+
+      const rawBefore = await readRaw(failurePath);
+      const entriesBefore = store.getRawEntriesForSync("failure");
+      const result = await store.replace(
+        "failure",
+        `[correction] ${TEST_MARKER} old failure`,
+        `[correction] ${TEST_MARKER} candidate failure`,
+      );
+
+      assert.equal(result.error, "Replacement would create a duplicate entry.");
+      assert.deepEqual(store.getRawEntriesForSync("failure"), entriesBefore);
+      assert.equal(await readRaw(failurePath), rawBefore);
+    });
+
+    it("allows a failure replacement duplicated only in another project", async () => {
+      const store = new MemoryStore(makeConfig());
+      await store.loadFromDisk();
+      await store.addFailure(`${TEST_MARKER} old failure`, { category: "correction", project: "project-a" });
+      await store.addFailure(`${TEST_MARKER} candidate failure`, { category: "correction", project: "project-b" });
+
+      const result = await store.replace(
+        "failure",
+        `[correction] ${TEST_MARKER} old failure`,
+        `[correction] ${TEST_MARKER} candidate failure`,
+      );
+
+      assert.equal(result.success, true);
+      assert.equal(store.getRawEntriesForSync("failure").filter((entry) => entry.includes(`${TEST_MARKER} candidate failure`)).length, 2);
+    });
+
     it("returns error when no match found", async () => {
       const store = new MemoryStore(makeConfig());
       await store.loadFromDisk();
@@ -1247,10 +1395,18 @@ describe("MemoryStore", { concurrency: 1 }, () => {
         throw new Error("injected conflict preservation failure");
       };
 
-      await assert.rejects(
-        store.add("memory", `${TEST_MARKER} failed local add`),
-        /injected post-publish verification failure/,
-      );
+      const warnings: unknown[][] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => { warnings.push(args); };
+      try {
+        await assert.rejects(
+          store.add("memory", `${TEST_MARKER} failed local add`),
+          /injected post-publish verification failure/,
+        );
+      } finally {
+        console.warn = originalWarn;
+      }
+      assert.ok(warnings.some((args) => String(args[0]).includes("conflict preservation")));
       assert.match(await readRaw(memoryPath), /original before preservation failure/);
       assert.doesNotMatch(await readRaw(memoryPath), /failed local add/);
 
@@ -1283,10 +1439,18 @@ describe("MemoryStore", { concurrency: 1 }, () => {
         throw new Error("injected conflict copy failure");
       };
 
-      await assert.rejects(
-        store.add("memory", `${TEST_MARKER} failed local add`),
-        /injected post-publish failure/,
-      );
+      const warnings: unknown[][] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: unknown[]) => { warnings.push(args); };
+      try {
+        await assert.rejects(
+          store.add("memory", `${TEST_MARKER} failed local add`),
+          /injected post-publish failure/,
+        );
+      } finally {
+        console.warn = originalWarn;
+      }
+      assert.ok(warnings.some((args) => String(args[0]).includes("conflict preservation")));
       const raw = await readRaw(memoryPath);
       assert.match(raw, /original before copy failure/);
       assert.doesNotMatch(raw, /failed local add/);
@@ -2002,6 +2166,75 @@ describe("bulk mutator external-mutation survival (#store-resurrection)", () => 
     const onDisk = await readRaw(file);
     assert.ok(onDisk.includes("External writer appended this unique line during the race."), "external entry must survive");
     assert.strictEqual(store.getMemoryEntries().length, 3);
+  });
+
+  it("warns and falls back to an unscoped entry when metadata decoding throws", () => {
+    const store = new MemoryStore(makeConfig({ memoryDir: dir }));
+    const decodeEntry = (store as any).decodeEntry.bind(store);
+    const originalFrom = Buffer.from;
+    const originalWarn = console.warn;
+    const warnings: unknown[][] = [];
+    Buffer.from = ((value: unknown, encoding?: string) => {
+      if (encoding === "base64url") throw new Error("injected metadata decode failure");
+      return originalFrom(value as never, encoding as never);
+    }) as typeof Buffer.from;
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+      const decoded = decodeEntry("Fact. <!-- created=2026-08-01, last=2026-08-01, project64=cHJvamVjdA -->");
+      assert.equal(decoded.text, "Fact.");
+      assert.equal(decoded.project, null);
+      assert.ok(warnings.some((args) => String(args[0]).includes("project metadata decode")));
+    } finally {
+      Buffer.from = originalFrom;
+      console.warn = originalWarn;
+    }
+  });
+
+  it("warns when vault archival fails without preventing a squeeze", async () => {
+    const fat = (i: number, d: string): string => `Fat entry number ${i}: ${"x".repeat(580)}` + meta(d);
+    const vaultPath = path.join(dir, "vault-is-a-file");
+    await fs.writeFile(vaultPath, "not a directory");
+    await writeRaw(file, [fat(1, "2026-08-01"), fat(2, "2026-08-02")].join(ENTRY_DELIMITER));
+    const store = new MemoryStore(makeConfig({ memoryDir: dir, memoryCharLimit: 1000, vaultPath }));
+    await store.loadFromDisk();
+
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+      assert.equal(await store.squeezeToCap("memory"), 1);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    const persisted = await readRaw(file);
+    assert.doesNotMatch(persisted, /Fat entry number 1:/);
+    assert.match(persisted, /Fat entry number 2:/);
+    assert.ok(warnings.some((args) => String(args[0]).includes("vault archive")));
+  });
+
+  it("warns about recovery cleanup failures while preserving a memory save", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-memory-prune-failure-"));
+    const tempFile = path.join(tempDir, MEMORY_FILE);
+    const recoveryDir = path.join(tempDir, ".recovery");
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    try {
+      await fs.writeFile(recoveryDir, "blocks recovery directory creation");
+      const store = new MemoryStore(makeConfig({ memoryDir: tempDir }));
+      await store.loadFromDisk();
+
+      console.warn = (...args: unknown[]) => { warnings.push(args); };
+      const result = await store.add("memory", `${TEST_MARKER} persisted despite recovery cleanup failure`);
+      assert.equal(result.success, true);
+      assert.match(await readRaw(tempFile), /persisted despite recovery cleanup failure/);
+      assert.ok(warnings.some((args) => String(args[0]).includes("legacy recovery migration")));
+      assert.ok(warnings.some((args) => String(args[0]).includes("recovery directory creation")));
+      assert.ok(warnings.some((args) => String(args[0]).includes("recovery pruning")));
+    } finally {
+      console.warn = originalWarn;
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("squeezeToCap() survives an external append and keeps the newest entries", async () => {

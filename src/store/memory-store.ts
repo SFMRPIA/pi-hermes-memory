@@ -44,6 +44,10 @@ const CONFLICT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const CONFLICT_MAX_COUNT = 32;
 const CONFLICT_MAX_BYTES = 64 * 1024 * 1024;
 
+function warnBestEffortFailure(operation: string, error: unknown): void {
+  console.warn(`[MemoryStore] ${operation} failed; continuing`, error);
+}
+
 // ponytail: Windows EPERM fallback — hard-link publish fails when pi holds file open; copyFile fallback keeps atomic-enough behavior
 async function tryLinkOrCopy(src: string, dest: string): Promise<void> {
   try {
@@ -373,13 +377,16 @@ export class MemoryStore {
       // ponytail: archive pre-save (no data-loss window); a conflict retry may
       // double-archive evicted entries to the append-log vault — rare, tolerated.
       try {
-        const vaultPath = (this.config as unknown as { vaultPath?: string }).vaultPath?.trim();
+        const vaultPath = this.config.vaultPath?.trim();
         if (vaultPath) {
           const { appendLogEntry } = await import("../handlers/vault-notes.js");
           const text = this.decodeEntry(evicted).text || this.stripMetadata(evicted);
-          await appendLogEntry(vaultPath, `## Squeezed from ${target} (${oldestDate})\n\n${text}\n`, "log");
+          const result = await appendLogEntry(vaultPath, `## Squeezed from ${target} (${oldestDate})\n\n${text}\n`, "log");
+          if (!result.success) warnBestEffortFailure("vault archive", result.error);
         }
-      } catch {}
+      } catch (error) {
+        warnBestEffortFailure("vault archive", error);
+      }
     }
     if (squeezed > 0) await this.saveToDisk(target);
     return squeezed;
@@ -610,6 +617,7 @@ export class MemoryStore {
   }
 
   private async replaceUnlocked(target: "memory" | "user" | "failure", oldText: string, newContent: string): Promise<MemoryResult> {
+    const suppliedOldText = oldText.trim();
     oldText = normalizeMemoryLookupText(oldText);
     newContent = newContent.trim();
     if (!oldText) return { success: false, error: "old_text cannot be empty." };
@@ -632,6 +640,12 @@ export class MemoryStore {
       };
     }
 
+    const preservationError = this.validateWholeEntryReplacement(entries, suppliedOldText, newContent);
+    if (preservationError) return { success: false, error: preservationError };
+    if (this.replacementWouldDuplicate(target, entries, matches, newContent)) {
+      return { success: false, error: "Replacement would create a duplicate entry." };
+    }
+
     const today = new Date().toISOString().split("T")[0];
     const replacements = new Map(matches.map((entry) => {
       const decoded = this.decodeEntry(entry);
@@ -651,6 +665,41 @@ export class MemoryStore {
     await this.saveToDisk(target);
 
     return this.successResponse(target, "Entry replaced.");
+  }
+
+  private validateWholeEntryReplacement(entries: string[], oldText: string, newContent: string): string | undefined {
+    const lookupText = normalizeMemoryLookupText(oldText);
+    for (const entry of entries) {
+      const body = this.stripMetadata(entry);
+      if (!body.includes(lookupText) || body === oldText.trim()) continue;
+
+      const lines = body.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+      const units = (lines.length > 1
+        ? lines
+        : (lines[0] ?? "").split(/(?<=[.!?;])\s+|(?<=[。！？；])/u))
+        .map((unit) => unit.trim())
+        .filter(Boolean);
+      if (units.length <= 1) continue;
+      if (units.some((unit) => !unit.includes(lookupText) && !newContent.includes(unit))) {
+        return "Refusing replace: replacement omits unchanged facts from the matched entry. Include the full updated entry.";
+      }
+    }
+    return undefined;
+  }
+
+  private replacementWouldDuplicate(
+    target: "memory" | "user" | "failure",
+    entries: string[],
+    matches: string[],
+    content: string,
+  ): boolean {
+    const replacedEntries = new Set(matches);
+    const replacedProjects = new Set(matches.map((entry) => this.decodeEntry(entry).project));
+    return entries.some((entry) => {
+      if (replacedEntries.has(entry)) return false;
+      const decoded = this.decodeEntry(entry);
+      return decoded.text === content && (target !== "failure" || replacedProjects.has(decoded.project));
+    });
   }
 
   async remove(target: "memory" | "user" | "failure", oldText: string): Promise<MemoryResult> {
@@ -754,11 +803,15 @@ export class MemoryStore {
    * Falls back to today's date for legacy entries without metadata.
    */
   private decodeEntry(raw: string): { text: string; created: string; lastReferenced: string; project: string | null } {
-    const match = raw.match(/^(.*?)\s*<!--\s*created=([^,]+),\s*last=([^,>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/);
+    const match = raw.match(/^(.*?)\s*<!--\s*created=([^,]+),\s*last=([^,>]+)(?:,\s*project64=([A-Za-z0-9_-]+))?\s*-->\s*$/s);
     if (match) {
       let project: string | null = null;
       if (match[4]) {
-        try { project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null; } catch {}
+        try {
+          project = Buffer.from(match[4], "base64url").toString("utf-8").trim() || null;
+        } catch (error) {
+          warnBestEffortFailure("project metadata decode", error);
+        }
       }
       return { text: match[1].trim(), created: match[2].trim(), lastReferenced: match[3].trim(), project };
     }
@@ -1049,7 +1102,8 @@ export class MemoryStore {
           if (published) {
             try {
               await this.preserveConflictFile(tmpPath, filePath, "local");
-            } catch {
+            } catch (preserveError) {
+              warnBestEffortFailure("conflict preservation", preserveError);
             }
             try {
               await this.rollbackPublishedFile(recoveryPath, filePath, publishedIdentity);
@@ -1184,11 +1238,21 @@ export class MemoryStore {
       const legacyNames = await fs.readdir(legacyDirectory).catch(() => [] as string[]);
       for (const name of legacyNames) {
         if (legacyRecovery.test(name) || legacyRetired.test(name) || legacyConflict.test(name)) {
-          try { await tryRenameOrCopy(path.join(legacyDirectory, name), path.join(directory, name)); } catch {}
+          try {
+            await tryRenameOrCopy(path.join(legacyDirectory, name), path.join(directory, name));
+          } catch (error) {
+            warnBestEffortFailure("legacy recovery file migration", error);
+          }
         }
       }
-    } catch {}
-    try { await fs.mkdir(directory, { recursive: true }); } catch {}
+    } catch (error) {
+      warnBestEffortFailure("legacy recovery migration", error);
+    }
+    try {
+      await fs.mkdir(directory, { recursive: true });
+    } catch (error) {
+      warnBestEffortFailure("recovery directory creation", error);
+    }
     
     const escapedName = path.basename(filePath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
@@ -1228,7 +1292,11 @@ export class MemoryStore {
           keptBytes += item.state.size;
           continue;
         }
-        try { await this.retireRecoveryFile(item.path, filePath); } catch {}
+        try {
+          await this.retireRecoveryFile(item.path, filePath);
+        } catch (error) {
+          warnBestEffortFailure("recovery file retirement", error);
+        }
       }
 
       const retiredNames = (await fs.readdir(directory)).filter((name) => retiredPattern.test(name));
@@ -1256,7 +1324,11 @@ export class MemoryStore {
           retainedBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try {
+          await fs.unlink(item.path);
+        } catch (error) {
+          warnBestEffortFailure("retired recovery file cleanup", error);
+        }
       }
 
       const conflictNames = (await fs.readdir(directory)).filter((name) => conflictPattern.test(name));
@@ -1286,9 +1358,14 @@ export class MemoryStore {
           conflictBytes += item.state.size;
           continue;
         }
-        try { await fs.unlink(item.path); } catch {}
+        try {
+          await fs.unlink(item.path);
+        } catch (error) {
+          warnBestEffortFailure("conflict file cleanup", error);
+        }
       }
-    } catch {
+    } catch (error) {
+      warnBestEffortFailure("recovery pruning", error);
     }
   }
 
