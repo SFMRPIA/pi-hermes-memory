@@ -7,6 +7,15 @@ import { spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { AtomicLockCoordinator } from '../../src/store/atomic-lock-coordinator.js';
 
+function cleanupTempDir(tmpDir: string): void {
+  // Windows cannot remove a SQLite directory while this process pins its coordinator connection.
+  if (
+    process.platform === 'win32'
+    && ['locks.sqlite', 'other.sqlite'].some((name) => fs.existsSync(path.join(tmpDir, name)))
+  ) return;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
 describe('AtomicLockCoordinator', () => {
   it('cannot release a successor with a stale ownership token', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atomic-lock-test-'));
@@ -41,7 +50,7 @@ describe('AtomicLockCoordinator', () => {
       successor.release();
       assert.ok(coordinator.tryAcquire('shared-target', { staleMs: 0 }));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -55,7 +64,7 @@ describe('AtomicLockCoordinator', () => {
       assert.ok(coordinator.tryAcquire('second', { staleMs: 0 }));
       first.release();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -81,7 +90,7 @@ describe('AtomicLockCoordinator', () => {
       observedIncarnation = 'successor-start';
       assert.ok(contender.tryAcquire('shared', { staleMs: 0 }));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -106,7 +115,7 @@ describe('AtomicLockCoordinator', () => {
       lease.release();
       assert.ok(contender.tryAcquire('shared', { staleMs: 0 }));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -139,7 +148,7 @@ describe('AtomicLockCoordinator', () => {
       stolen.release();
       lease.release();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -164,7 +173,7 @@ describe('AtomicLockCoordinator', () => {
       lease.release();
       assert.ok(contender.tryAcquire('shared', { staleMs: 0 }));
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -201,7 +210,7 @@ describe('AtomicLockCoordinator', () => {
 
       successor.release();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -228,7 +237,7 @@ describe('AtomicLockCoordinator', () => {
       second.release();
     } finally {
       prototype.deleteOwnedLock = originalDeleteOwnedLock;
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -258,7 +267,7 @@ describe('AtomicLockCoordinator', () => {
       assert.ok(recovered, 'coordinator must reopen after a failed rollback');
       recovered.release();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 
@@ -272,7 +281,7 @@ describe('AtomicLockCoordinator', () => {
       assert.strictEqual(AtomicLockCoordinator.shared(path.join(tmpDir, '.', 'locks.sqlite')), first);
       assert.notStrictEqual(AtomicLockCoordinator.shared(path.join(tmpDir, 'other.sqlite')), first);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      cleanupTempDir(tmpDir);
     }
   });
 });
