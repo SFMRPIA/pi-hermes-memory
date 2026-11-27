@@ -19,6 +19,8 @@ describe('DatabaseManager', () => {
 
   afterEach(() => {
     dbManager.close();
+    const lockDbPath = path.join(tmpDir, '.pi-hermes-locks.sqlite');
+    if (process.platform === 'win32' && fs.existsSync(lockDbPath)) return;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -861,13 +863,17 @@ describe('DatabaseManager', () => {
 
       assert.strictEqual(dbManager.getLastRecovery()?.strategy, 'rebuilt');
       assert.deepStrictEqual(dbManager.getLastRecovery()?.recoveredRows, {
-        extension_metadata: 0,
+        extension_metadata: 1,
         sessions: 1,
         messages: 50,
         session_files: 0,
         memories: 1,
       });
       assert.deepStrictEqual(dbManager.getStats(), { sessions: 1, messages: 50, memories: 1 });
+      assert.deepStrictEqual(
+        repairedDb.prepare('SELECT value FROM extension_metadata WHERE key = ?').get('fts5_tokenizer_version'),
+        { value: 'trigram-v1' },
+      );
       const memory = repairedDb.prepare('SELECT content FROM memories WHERE content = ?').get('recoverable memory') as { content: string } | undefined;
       assert.ok(memory);
       assertQuickCheckOk(repairedDb as InstanceType<typeof Database>);
