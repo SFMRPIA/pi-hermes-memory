@@ -42,6 +42,8 @@ export interface MemoryConfig {
   reviewTransport?: ReviewTransport;
   /** Flush memories before compaction. Default: true */
   flushOnCompact: boolean;
+  /** Shared compact-flush work budget in milliseconds. Default: 60000; non-positive disables compact flush. */
+  flushCompactTimeoutMs?: number;
   /** Flush memories on session shutdown. Default: true */
   flushOnShutdown: boolean;
   /** Minimum user turns before flush triggers. Default: 6 */

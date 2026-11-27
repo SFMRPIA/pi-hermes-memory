@@ -264,7 +264,7 @@ describe("setupSessionFlush", () => {
   // ── Exec args verification ──────────────────────────────────────────
 
   it("Flush uses pi.exec with correct args", async () => {
-    const config = defaultConfig();
+    const config = defaultConfig({ reviewTransport: "subprocess" });
     setupSessionFlush(mockPi.pi, mockStore, null, config);
 
     await emitUserTurns(mockPi.handlers, 8);
@@ -275,7 +275,7 @@ describe("setupSessionFlush", () => {
 
     assert.equal(mockPi.execCalls.length, 1);
 
-    const [, , opts] = mockPi.execCalls[0].args;
+    const [, , opts] = mockPi.execCalls[0].args as [unknown, unknown, { timeout: number }];
     const args = logicalChildArgs(mockPi.execCalls[0]);
     assert.equal(args[0], "-p");
     assert.equal(args[1], "--no-session");
@@ -290,9 +290,11 @@ describe("setupSessionFlush", () => {
     );
     assert.ok(message.includes("msg 0"), "flush message should contain conversation text");
 
-    // Options should include timeout
+    // The watchdog gets the remaining 60s work budget; pi.exec adds its 5s kill grace.
     assert.ok(opts, "options should be passed");
-    assert.equal(opts.timeout, 35000);
+    const workTimeout = Number((mockPi.execCalls[0].args[1] as string[])[1]);
+    assert.ok(workTimeout > 0 && workTimeout <= 60_000);
+    assert.equal(opts.timeout, workTimeout + 5_000);
   });
 
   it("passes child LLM override args to flush subprocesses", async () => {
@@ -572,5 +574,344 @@ describe("direct transport", () => {
 
     assert.equal(directCalls.length, 0, "subprocess transport must not invoke direct completion");
     assert.equal(mockPi.execCalls.length, 1);
+  });
+});
+
+describe("compact flush deadline", () => {
+  let mockPi: MockSessionFlushPi;
+
+  beforeEach(() => {
+    mockPi = createMockPi();
+    directCalls = [];
+  });
+
+  const failedDirect: DirectReviewResult = {
+    ok: false,
+    appliedCount: 0,
+    fallbackReason: "provider_error",
+  };
+
+  function setup(
+    harness: MockSessionFlushPi,
+    config: Partial<MemoryConfig>,
+    deps: Record<string, unknown> = {},
+  ) {
+    setupSessionFlush(
+      harness.pi as any,
+      mockStore,
+      null,
+      defaultConfig(config),
+      null,
+      null,
+      {
+        isWriteAdmitted: async () => ({ admitted: true }),
+        now: () => 0,
+        ...deps,
+      } as any,
+    );
+  }
+
+  function contextWithWarnings(warnings: Array<{ message: string; level?: string }> = []) {
+    return {
+      ...defaultFlushCtx(),
+      ui: {
+        notify: (message: string, level?: string) => warnings.push({ message, level }),
+      },
+    };
+  }
+
+  async function waitForAdmissionHook(started: Promise<void>): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        started.then(() => true),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 250); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  it("passes only the remaining shared budget and keeps watchdog grace separate", async () => {
+    let now = 0;
+    const notifications: Array<{ message: string; level?: string }> = [];
+    const deps = {
+      now: () => now,
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        now = 20_000;
+        return failedDirect;
+      },
+    };
+    setup(mockPi, { reviewTransport: "direct", flushCompactTimeoutMs: 60_000 }, deps);
+    await primeFlushReady(mockPi.handlers);
+    await emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: undefined },
+      contextWithWarnings(notifications),
+    );
+
+    const directOptions = directCalls[0][3] as { timeoutMs: number; signal: AbortSignal };
+    assert.equal(directOptions.timeoutMs, 60_000);
+    assert.equal(directOptions.signal.aborted, false);
+    assert.equal(Number((mockPi.execCalls[0].args[1] as string[])[1]), 40_000);
+    assert.equal((mockPi.execCalls[0].args[2] as { timeout: number }).timeout, 45_000);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("skips fallback and warns once when only 4,999ms remain", async () => {
+    let now = 0;
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setup(mockPi, { reviewTransport: "direct" }, {
+      now: () => now,
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        now = 55_001;
+        return failedDirect;
+      },
+    });
+    await primeFlushReady(mockPi.handlers);
+    await emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: undefined },
+      contextWithWarnings(notifications),
+    );
+
+    assert.equal(mockPi.execCalls.length, 0);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].level, "warning");
+  });
+
+  it("allows exactly 5,000ms remaining and a full budget below 5,000ms", async () => {
+    let now = 0;
+    setup(mockPi, { reviewTransport: "direct" }, {
+      now: () => now,
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        now = 55_000;
+        return failedDirect;
+      },
+    });
+    await primeFlushReady(mockPi.handlers);
+    await emit(mockPi.handlers, "session_before_compact", { signal: undefined }, defaultFlushCtx());
+    assert.equal(Number((mockPi.execCalls[0].args[1] as string[])[1]), 5_000);
+
+    const smallBudgetPi = createMockPi();
+    setup(smallBudgetPi, { reviewTransport: "subprocess", flushCompactTimeoutMs: 2_000 });
+    await primeFlushReady(smallBudgetPi.handlers);
+    await emit(smallBudgetPi.handlers, "session_before_compact", { signal: undefined }, defaultFlushCtx());
+    assert.equal(Number((smallBudgetPi.execCalls[0].args[1] as string[])[1]), 2_000);
+    assert.equal((smallBudgetPi.execCalls[0].args[2] as { timeout: number }).timeout, 7_000);
+  });
+
+  it("does not spawn for direct success, maintenance denial, or pre-abort", async () => {
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+      for (const scenario of [
+        { name: "success", result: { ok: true, appliedCount: 1 } as DirectReviewResult },
+        { name: "maintenance", result: { ok: false, appliedCount: 0, fallbackReason: "maintenance" } as DirectReviewResult },
+        { name: "pre-abort", result: failedDirect, preAbort: true },
+      ]) {
+        const harness = createMockPi();
+        directCalls = [];
+        setup(harness, { reviewTransport: "direct" }, {
+          runDirectMemoryCompletion: async (...args: unknown[]) => {
+            directCalls.push(args);
+            return scenario.result;
+          },
+        });
+        await primeFlushReady(harness.handlers);
+        const controller = new AbortController();
+        if (scenario.preAbort) controller.abort();
+        const notifications: Array<{ message: string; level?: string }> = [];
+        await emit(
+          harness.handlers,
+          "session_before_compact",
+          { signal: controller.signal },
+          contextWithWarnings(notifications),
+        );
+        assert.equal(harness.execCalls.length, 0, scenario.name);
+        assert.equal(notifications.length, 0, scenario.name);
+        assert.equal(directCalls.length, scenario.preAbort ? 0 : 1, scenario.name);
+      }
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("does not fall back when the parent aborts during direct completion", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<DirectReviewResult>();
+    const controller = new AbortController();
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setup(mockPi, { reviewTransport: "direct" }, {
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        started.resolve();
+        return release.promise;
+      },
+    });
+    await primeFlushReady(mockPi.handlers);
+    const compact = emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: controller.signal },
+      contextWithWarnings(notifications),
+    );
+    await started.promise;
+    const directSignal = (directCalls[0][3] as { signal: AbortSignal }).signal;
+    controller.abort();
+    assert.equal(directSignal.aborted, true);
+    release.resolve(failedDirect);
+    await compact;
+
+    assert.equal(mockPi.execCalls.length, 0);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("does not fall back when the parent aborts during write admission", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<{ admitted: true }>();
+    const controller = new AbortController();
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setup(mockPi, { reviewTransport: "direct" }, {
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        return failedDirect;
+      },
+      isWriteAdmitted: () => {
+        started.resolve();
+        return release.promise;
+      },
+    });
+    await primeFlushReady(mockPi.handlers);
+    const compact = emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: controller.signal },
+      contextWithWarnings(notifications),
+    );
+    assert.equal(await waitForAdmissionHook(started.promise), true, "write admission hook should run");
+    controller.abort();
+    release.resolve({ admitted: true });
+    await compact;
+
+    assert.equal(mockPi.execCalls.length, 0);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("warns once and skips fallback when the budget expires during admission", async () => {
+    let now = 0;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<{ admitted: true }>();
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setup(mockPi, { reviewTransport: "direct" }, {
+      now: () => now,
+      runDirectMemoryCompletion: async (...args: unknown[]) => {
+        directCalls.push(args);
+        return failedDirect;
+      },
+      isWriteAdmitted: () => {
+        started.resolve();
+        return release.promise;
+      },
+    });
+    await primeFlushReady(mockPi.handlers);
+    const compact = emit(
+      mockPi.handlers,
+      "session_before_compact",
+      { signal: undefined },
+      contextWithWarnings(notifications),
+    );
+    assert.equal(await waitForAdmissionHook(started.promise), true, "write admission hook should run");
+    now = 60_000;
+    release.resolve({ admitted: true });
+    await compact;
+
+    assert.equal(mockPi.execCalls.length, 0);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].level, "warning");
+  });
+
+  it("warns once for child failures but stays silent on external cancellation", async () => {
+    for (const failure of ["killed", "nonzero", "throw"] as const) {
+      const harness = createMockPi();
+      const notifications: Array<{ message: string; level?: string }> = [];
+      let calls = 0;
+      harness.pi.exec = async () => {
+        calls++;
+        if (failure === "throw") throw new Error("child failed");
+        return failure === "killed"
+          ? { code: 0, stdout: "", stderr: "", killed: true }
+          : { code: 1, stdout: "", stderr: "", killed: false };
+      };
+      setup(harness, { reviewTransport: "subprocess" });
+      await primeFlushReady(harness.handlers);
+      await emit(
+        harness.handlers,
+        "session_before_compact",
+        { signal: undefined },
+        contextWithWarnings(notifications),
+      );
+      assert.equal(calls, 1, failure);
+      assert.equal(notifications.length, 1, failure);
+      assert.equal(notifications[0].level, "warning", failure);
+    }
+
+    const harness = createMockPi();
+    const notifications: Array<{ message: string; level?: string }> = [];
+    const controller = new AbortController();
+    harness.pi.exec = async () => {
+      controller.abort();
+      throw new Error("child cancelled");
+    };
+    setup(harness, { reviewTransport: "subprocess" });
+    await primeFlushReady(harness.handlers);
+    await emit(
+      harness.handlers,
+      "session_before_compact",
+      { signal: controller.signal },
+      contextWithWarnings(notifications),
+    );
+    assert.equal(notifications.length, 0);
+  });
+
+  it("keeps shutdown fire-and-forget with its fixed 10s budget when compact is disabled", async () => {
+    const harness = createMockPi();
+    setup(harness, { reviewTransport: "subprocess", flushCompactTimeoutMs: 0 });
+    await primeFlushReady(harness.handlers);
+    const notifications: Array<{ message: string; level?: string }> = [];
+    const ctx = contextWithWarnings(notifications);
+    await emit(harness.handlers, "session_before_compact", { signal: undefined }, ctx);
+    const compactCalls = harness.execCalls.length;
+
+    const started = Promise.withResolvers<{ args: unknown[] }>();
+    const release = Promise.withResolvers<{ code: number; stdout: string; stderr: string }>();
+    harness.pi.exec = async (...args: unknown[]) => {
+      started.resolve({ args });
+      return release.promise;
+    };
+    const shutdown = emit(harness.handlers, "session_shutdown", {}, ctx);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const completed = await Promise.race([
+      shutdown.then(() => true),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 500); }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!completed) {
+      release.resolve({ code: 0, stdout: "", stderr: "" });
+      await shutdown;
+      assert.fail("shutdown waited for the child process");
+    }
+
+    const call = await started.promise;
+    assert.equal(compactCalls, 0, "compact opt-out should not suppress the shutdown flush");
+    assert.equal(Number((call.args[1] as string[])[1]), 10_000);
+    assert.equal((call.args[2] as { timeout: number }).timeout, 15_000);
+    assert.equal(notifications.length, 0);
+    release.resolve({ code: 0, stdout: "", stderr: "" });
   });
 });

@@ -383,6 +383,41 @@ describe("execChildPrompt", () => {
     assert.equal(calls[0].timeout, 35000);
   });
 
+  it("does not spawn when abort lands after prompt preparation and cleans temporary files", async () => {
+    const abortController = new AbortController();
+    let prepared: { dir: string; filePath: string } | undefined;
+    let removedDirectory = "";
+    let execCalls = 0;
+
+    await assert.rejects(
+      execChildPrompt({
+        exec: async () => {
+          execCalls++;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      } as any, "abort after prompt preparation", {}, {
+        signal: abortController.signal,
+        timeoutMs: 30000,
+      }, {
+        onPromptPrepared: (temporaryPrompt: { dir: string; filePath: string }) => {
+          prepared = temporaryPrompt;
+          abortController.abort();
+        },
+        removeTemporaryDirectory: async (directory: string) => {
+          removedDirectory = directory;
+          await fs.rm(directory, { recursive: true, force: true });
+        },
+      } as any),
+      { name: "AbortError" },
+    );
+
+    assert.equal(execCalls, 0);
+    assert.ok(prepared);
+    assert.equal(removedDirectory, prepared.dir);
+    await assert.rejects(fs.access(prepared.filePath), { code: "ENOENT" });
+    await assert.rejects(fs.access(prepared.dir), { code: "ENOENT" });
+  });
+
   it("cancels through the watchdog without forwarding the abort signal to pi.exec", async () => {
     const abortController = new AbortController();
     let cancelPath = "";

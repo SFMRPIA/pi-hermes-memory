@@ -28,6 +28,7 @@ interface ExecChildPromptOptions {
 
 interface ExecChildPromptDependencies {
   removeTemporaryDirectory: (dir: string) => Promise<void>;
+  onPromptPrepared?: (temporaryPrompt: { dir: string; filePath: string }) => void;
 }
 
 const DEFAULT_EXEC_CHILD_PROMPT_DEPENDENCIES: ExecChildPromptDependencies = {
@@ -402,7 +403,11 @@ async function writePromptToTemporaryFile(prompt: string): Promise<{ dir: string
     await fs.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
     return { dir, filePath };
   } catch (error) {
-    try { await fs.rm(dir, { recursive: true, force: true }); } catch {}
+    try {
+      await fs.rm(dir, { recursive: true, force: true });
+    } catch {
+      appendConsolidationLog("[hermes-memory] temporary prompt directory cleanup failed after a prompt write error");
+    }
     throw error;
   }
 }
@@ -427,6 +432,9 @@ export async function execChildPrompt(
   if (options.signal?.aborted) requestCancellation();
 
   try {
+    dependencies.onPromptPrepared?.(temporaryPrompt);
+    options.signal?.throwIfAborted();
+
     let attempt = "primary";
     try {
       const invocation = resolveWatchedChildPiInvocation(
@@ -437,6 +445,7 @@ export async function execChildPrompt(
       appendConsolidationLog(
         `[hermes-memory] child spawn attempt=${attempt} cmd=${invocation.command} args=${invocation.args.join(" ")} timeout=${options.timeoutMs} ts=${new Date().toISOString()}`,
       );
+      options.signal?.throwIfAborted();
       const childStartedAt = Date.now();
       const result = await pi.exec(invocation.command, invocation.args, execOptions) as PiExecResult;
       appendConsolidationLog(
@@ -475,6 +484,7 @@ export async function execChildPrompt(
     appendConsolidationLog(
       `[hermes-memory] child spawn attempt=${attempt} cmd=${retryInvocation.command} args=${retryInvocation.args.join(" ")} timeout=${options.timeoutMs} ts=${new Date().toISOString()}`,
     );
+    options.signal?.throwIfAborted();
     const retryStartedAt = Date.now();
     const retryResult = await pi.exec(retryInvocation.command, retryInvocation.args, execOptions) as PiExecResult;
     appendConsolidationLog(
@@ -486,7 +496,12 @@ export async function execChildPrompt(
     try {
       await dependencies.removeTemporaryDirectory(temporaryPrompt.dir);
     } catch {
-      try { await fs.unlink(temporaryPrompt.filePath); } catch {}
+      appendConsolidationLog("[hermes-memory] temporary prompt directory cleanup failed; attempting file cleanup");
+      try {
+        await fs.unlink(temporaryPrompt.filePath);
+      } catch {
+        appendConsolidationLog("[hermes-memory] temporary prompt file cleanup failed");
+      }
     }
   }
 }

@@ -489,6 +489,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
   "consolidationTimeoutMs": 180000,
   "flushOnCompact": true,
   "flushOnShutdown": true,
+  "flushCompactTimeoutMs": 60000,
   "flushMinTurns": 6,
   "flushRecentMessages": 0
 }
@@ -533,6 +534,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `failureInjectionMaxEntries` | `5` | Legacy mode only: maximum number of failure memories to inject |
 | `flushOnCompact` | `true` | Flush memories before Pi compacts context |
 | `flushOnShutdown` | `true` | Flush memories when session ends |
+| `flushCompactTimeoutMs` | `60000` | Shared work budget in milliseconds for pre-compaction flush; fallback children get only the remaining time. `0` or negative disables compact flush only. Positive values below the default are accepted with a warning. Shutdown remains independent with its fixed 10-second budget |
 | `flushMinTurns` | `6` | Minimum turns before flush triggers |
 | `flushRecentMessages` | `0` | Recent messages included in session flush (`0` = all) |
 

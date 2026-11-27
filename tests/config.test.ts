@@ -26,6 +26,7 @@ describe("loadConfig", () => {
     assert.strictEqual(config.reviewTransport, "direct");
     assert.strictEqual(config.flushOnCompact, true);
     assert.strictEqual(config.flushOnShutdown, true);
+    assert.strictEqual(config.flushCompactTimeoutMs, 60000);
     assert.strictEqual(config.flushMinTurns, 6);
     assert.strictEqual(config.flushRecentMessages, 0);
     assert.strictEqual(config.memoryOverflowStrategy, "auto-consolidate");
@@ -44,6 +45,43 @@ describe("loadConfig", () => {
     assert.strictEqual(config.quickCheckOnOpen, true);
     assert.strictEqual(config.skillsEnabled, true);
     assert.deepStrictEqual(config.sessionIndexExclude, []);
+  });
+
+  it("accepts non-positive finite compact flush timeouts as disabled values", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of [0, -1]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ flushCompactTimeoutMs: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).flushCompactTimeoutMs, value);
+    }
+  });
+
+  it("warns once when a positive compact flush timeout is below the default", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => { warnings.push(String(message)); };
+    try {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ flushCompactTimeoutMs: 2000 }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).flushCompactTimeoutMs, 2000);
+      assert.strictEqual(warnings.length, 1);
+      assert.match(warnings[0], /flushCompactTimeoutMs.*60000/i);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("falls back to the compact flush timeout default for malformed values", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const malformed = [
+      JSON.stringify({ flushCompactTimeoutMs: "5000" }),
+      JSON.stringify({ flushCompactTimeoutMs: null }),
+      '{"flushCompactTimeoutMs":1e400}',
+      "{malformed",
+    ];
+    for (const raw of malformed) {
+      fs.writeFileSync(TEST_CONFIG_PATH, raw);
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).flushCompactTimeoutMs, 60000);
+    }
   });
 
   it("trims valid sessionIndexExclude names and warns once for invalid entries", () => {
