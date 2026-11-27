@@ -657,7 +657,14 @@ async function runDirectMemoryCompletionInner(
     providerNoticeState?: { logged: boolean };
   } = {},
 ): Promise<DirectReviewResult> {
-  const complete = deps.completeSimple ?? completeSimple;
+  const registryWithSimple = ctx.modelRegistry as typeof ctx.modelRegistry & {
+    streamSimple?: (...args: Parameters<typeof completeSimple>) => {
+      result(): ReturnType<typeof completeSimple>;
+    };
+  };
+  const complete = deps.completeSimple ?? (typeof registryWithSimple.streamSimple === "function"
+    ? (...args: Parameters<typeof completeSimple>) => registryWithSimple.streamSimple!(...args).result()
+    : completeSimple);
   const aborted = (): DirectReviewResult => ({ ok: false, appliedCount: 0, fallbackReason: "aborted" });
   if (options.signal?.aborted) return aborted();
 

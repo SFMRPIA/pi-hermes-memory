@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { MemoryStore } from "../../src/store/memory-store.js";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { registerApiProvider, unregisterApiProviders } from "@earendil-works/pi-ai/compat";
 import {
   applyReviewOperations,
   buildDirectReviewCompletionOptions,
@@ -307,6 +308,204 @@ describe("provider auth freshness", () => {
     ]) {
       assert.strictEqual(isAuthRejection(message), false, message);
     }
+  });
+});
+
+describe("session model registry streamSimple (#298)", () => {
+  let tmpDir: string;
+  let apiSequence = 0;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "registry-direct-"));
+  });
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  function extensionModel(): Model<Api> {
+    return {
+      id: "extension-only-model",
+      provider: "extension-provider",
+      api: `hermes-extension-api-${++apiSequence}`,
+      reasoning: false,
+    } as Model<Api>;
+  }
+
+  function modelRegistry(model: Model<Api>, extras: Record<string, unknown> = {}) {
+    return {
+      getApiKeyAndHeaders: async (requested: Model<Api>) => {
+        assert.strictEqual(requested, model);
+        return { ok: true as const, apiKey: "registry-key", headers: { "X-Test": "registry" }, env: { TEST_PROVIDER_ENV: "yes" } };
+      },
+      getAll: () => [model],
+      getAvailable: () => [model],
+      ...extras,
+    };
+  }
+
+  function saveResponse(content = "registry completion save") {
+    return {
+      stopReason: "stop",
+      content: [{
+        type: "text",
+        text: JSON.stringify({ operations: [{ action: "add", target: "memory", content }] }),
+      }],
+    };
+  }
+
+  function registerFakeTransport(
+    api: string,
+    onCall: (model: unknown, context: unknown, options: unknown) => void,
+    response: unknown,
+  ): () => void {
+    const sourceId = `registry-direct-test-${api}`;
+    registerApiProvider({
+      api: api as Api,
+      stream: () => { throw new Error("unexpected full-stream transport"); },
+      streamSimple: (model, context, options) => {
+        onCall(model, context, options);
+        return { result: async () => response };
+      },
+    } as never, sourceId);
+    return () => unregisterApiProviders(sourceId);
+  }
+
+  function freshStore() {
+    return new MemoryStore({
+      memoryDir: tmpDir,
+      memoryCharLimit: 5000,
+      userCharLimit: 5000,
+      autoConsolidate: true,
+    });
+  }
+
+  async function run(
+    model: Model<Api>,
+    registry: unknown,
+    deps: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ) {
+    const store = freshStore();
+    await store.loadFromDisk();
+    const result = await runDirectMemoryCompletion(
+      { model, modelRegistry: registry } as never,
+      store,
+      null,
+      { userPrompt: "direct user prompt", systemPrompt: "direct system prompt", config: {}, timeoutMs: 5000, signal } as never,
+      null,
+      null,
+      deps as never,
+    );
+    return { result, store };
+  }
+
+  it("uses the registry method with its receiver and applies its completion", async () => {
+    const model = extensionModel();
+    const response = saveResponse();
+    let receiver: unknown;
+    let captured: unknown[] = [];
+    const registry = modelRegistry(model, {
+      streamSimple: function (this: unknown, ...args: unknown[]) {
+        receiver = this;
+        captured = args;
+        return { result: async () => response };
+      },
+    });
+    const signal = new AbortController().signal;
+    const { result, store } = await run(model, registry, {}, signal);
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+    assert.ok(store.getMemoryEntries().some((entry) => entry.includes("registry completion save")));
+    assert.strictEqual(receiver, registry);
+    const [passedModel, request, options] = captured as [Model<Api>, {
+      systemPrompt: string;
+      messages: Array<{ content: Array<{ type: string; text: string }> }>;
+    }, { apiKey?: string; headers?: Record<string, string>; env?: Record<string, string>; signal?: AbortSignal }];
+    assert.strictEqual(passedModel, model);
+    assert.strictEqual(request.systemPrompt, "direct system prompt");
+    assert.strictEqual(request.messages[0]?.content[0]?.text, "direct user prompt");
+    assert.strictEqual(options.apiKey, "registry-key");
+    assert.deepStrictEqual(options.headers, { "X-Test": "registry" });
+    assert.deepStrictEqual(options.env, { TEST_PROVIDER_ENV: "yes" });
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.strictEqual(options.signal.aborted, false);
+  });
+
+  it("prefers the explicit completeSimple dependency over the registry", async () => {
+    const model = extensionModel();
+    let registryCalls = 0;
+    const registry = modelRegistry(model, { streamSimple: () => { registryCalls++; throw new Error("must not call registry"); } });
+    let overrideCalls = 0;
+    const { result } = await run(model, registry, {
+      completeSimple: async () => {
+        overrideCalls++;
+        return saveResponse("dependency override save");
+      },
+    });
+
+    assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+    assert.strictEqual(overrideCalls, 1);
+    assert.strictEqual(registryCalls, 0);
+  });
+
+  it("uses the compatibility transport when streamSimple is absent or non-callable", async () => {
+    for (const kind of ["absent", "non-callable"] as const) {
+      const model = extensionModel();
+      let transportCalls = 0;
+      const unregister = registerFakeTransport(model.api, () => { transportCalls++; }, saveResponse(`${kind} fallback save`));
+      try {
+        const extras = kind === "non-callable" ? { streamSimple: 123 } : {};
+        const { result, store } = await run(model, modelRegistry(model, extras));
+        assert.deepStrictEqual(result, { ok: true, appliedCount: 1 });
+        assert.strictEqual(transportCalls, 1);
+        assert.ok(store.getMemoryEntries().some((entry) => entry.includes(`${kind} fallback save`)));
+      } finally {
+        unregister();
+      }
+    }
+  });
+
+  it("does not retry globally when registry streaming or its result fails", async () => {
+    for (const failure of ["throw", "reject"] as const) {
+      const model = extensionModel();
+      let registryCalls = 0;
+      let transportCalls = 0;
+      const unregister = registerFakeTransport(model.api, () => { transportCalls++; }, saveResponse("must not run"));
+      try {
+        const registry = modelRegistry(model, {
+          streamSimple: () => {
+            registryCalls++;
+            if (failure === "throw") throw new Error("registry stream failed");
+            return { result: async () => { throw new Error("registry result failed"); } };
+          },
+        });
+        const { result } = await run(model, registry);
+        assert.strictEqual(result.ok, false);
+        assert.strictEqual(result.fallbackReason, "provider_error");
+        assert.strictEqual(registryCalls, 1);
+        assert.strictEqual(transportCalls, 0);
+      } finally {
+        unregister();
+      }
+    }
+  });
+
+  it("does not resolve auth or start either transport for a pre-aborted signal", async () => {
+    const model = extensionModel();
+    const controller = new AbortController();
+    controller.abort();
+    let authCalls = 0;
+    let registryCalls = 0;
+    const registry = {
+      ...modelRegistry(model),
+      getApiKeyAndHeaders: async () => { authCalls++; return { ok: true as const, apiKey: "registry-key" }; },
+      streamSimple: () => { registryCalls++; throw new Error("must not call registry"); },
+    };
+    const { result } = await run(model, registry, {}, controller.signal);
+
+    assert.deepStrictEqual(result, { ok: false, appliedCount: 0, fallbackReason: "aborted" });
+    assert.strictEqual(authCalls, 0);
+    assert.strictEqual(registryCalls, 0);
   });
 });
 
