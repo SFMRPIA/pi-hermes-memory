@@ -11,6 +11,13 @@ import {
 } from "../../src/store/sqlite-native.js";
 
 const require = createRequire(import.meta.url);
+const fakePackageRoot = path.join(
+  path.parse(path.resolve(".")).root,
+  "__pi_hermes_fake_npm__",
+  "node_modules",
+  "better-sqlite3",
+);
+const fakeEntryPath = path.join(fakePackageRoot, "lib", "index.js");
 
 type RequireCache = Record<string, unknown>;
 
@@ -76,7 +83,7 @@ describe("sqlite-native loader", () => {
       },
       (id: string) => {
         assert.equal(id, "better-sqlite3");
-        return path.join("/tmp/fake-npm/node_modules/better-sqlite3/lib/index.js");
+        return fakeEntryPath;
       },
     );
 
@@ -85,7 +92,7 @@ describe("sqlite-native loader", () => {
       requireImpl: req,
       rebuild: (packageRoot) => {
         rebuilt = true;
-        assert.equal(packageRoot, "/tmp/fake-npm/node_modules/better-sqlite3");
+        assert.equal(packageRoot, fakePackageRoot);
         return { ok: true, detail: "rebuilt" };
       },
     });
@@ -102,7 +109,7 @@ describe("sqlite-native loader", () => {
           "The module 'x.node' was compiled against a different Node.js version using NODE_MODULE_VERSION 108",
         );
       },
-      () => path.join("/tmp/fake-npm/node_modules/better-sqlite3/lib/index.js"),
+      () => fakeEntryPath,
     );
 
     assert.throws(
@@ -118,7 +125,7 @@ describe("sqlite-native loader", () => {
         assert.match(message, /npm rebuild better-sqlite3/);
         assert.match(message, /Homebrew/);
         assert.match(message, /npm missing/);
-        assert.equal(error.packageRoot, "/tmp/fake-npm/node_modules/better-sqlite3");
+        assert.equal(error.packageRoot, fakePackageRoot);
         return true;
       },
     );
