@@ -1,6 +1,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -8,6 +9,7 @@ import {
   isDatabaseMigrationPending,
   migrateExtensionRoot,
 } from "../src/extension-root-migration.js";
+import * as migration from "../src/extension-root-migration.js";
 
 let tmpDir = "";
 
@@ -16,10 +18,30 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  const lockDatabase = path.join(tmpDir, "pi-hermes-memory", ".pi-hermes-locks.sqlite");
+  if (process.platform === "win32" && fs.existsSync(lockDatabase)) return;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 describe("migrateExtensionRoot", () => {
+  it("normalizes Bun PRAGMA values into validated results", () => {
+    const normalize = (migration as unknown as Record<string, unknown>).normalizePragmaResult;
+    assert.equal(typeof normalize, "function");
+    if (typeof normalize !== "function") return;
+    const parse = normalize as (query: string, row: unknown, simple?: boolean) => unknown;
+    assert.equal(parse("integrity_check", { integrity_check: "ok" }, true), "ok");
+    assert.deepStrictEqual(parse("integrity_check", { integrity_check: "ok" }), [{ integrity_check: "ok" }]);
+    assert.equal(parse("integrity_check", undefined, true), undefined);
+    assert.deepStrictEqual(parse("integrity_check", undefined), []);
+    const blob = new Uint8Array([1, 2]);
+    assert.strictEqual(parse("encoding", blob, true), blob);
+    assert.deepStrictEqual(parse("encoding", blob), [blob]);
+    assert.throws(
+      () => parse("integrity_check", { integrity_check: {} }, true),
+      /Unsupported SQLite PRAGMA result for integrity_check/,
+    );
+  });
+
   it("moves legacy files into new extension root", async () => {
     const legacy = path.join(tmpDir, "memory");
     const target = path.join(tmpDir, "pi-hermes-memory");
@@ -77,6 +99,12 @@ describe("migrateExtensionRoot", () => {
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
     const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    let sourceDbOpen = true;
+    const closeSourceDb = () => {
+      if (!sourceDbOpen) return;
+      sourceDb.close();
+      sourceDbOpen = false;
+    };
     try {
       sourceDb.pragma("journal_mode = WAL");
       sourceDb.pragma("wal_autocheckpoint = 0");
@@ -85,7 +113,9 @@ describe("migrateExtensionRoot", () => {
       sourceDb.prepare("INSERT INTO memories VALUES (?)").run("committed only in WAL");
       assert.equal(fs.existsSync(path.join(legacy, "sessions.db-wal")), true);
 
-      const result = await migrateExtensionRoot(legacy, target);
+      const result = await migrateExtensionRoot(legacy, target, {
+        onDatabaseBackupProgress: closeSourceDb,
+      });
 
       assert.deepStrictEqual(result.criticalFailures, []);
       const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
@@ -101,7 +131,7 @@ describe("migrateExtensionRoot", () => {
         assert.equal(fs.existsSync(path.join(legacy, name)), false);
       }
     } finally {
-      sourceDb.close();
+      closeSourceDb();
     }
   });
 
@@ -110,6 +140,12 @@ describe("migrateExtensionRoot", () => {
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
     const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    let sourceDbOpen = true;
+    const closeSourceDb = () => {
+      if (!sourceDbOpen) return;
+      sourceDb.close();
+      sourceDbOpen = false;
+    };
     let checkpointTriggered = false;
     try {
       sourceDb.pragma("journal_mode = WAL");
@@ -128,6 +164,7 @@ describe("migrateExtensionRoot", () => {
           if (checkpointTriggered) return;
           checkpointTriggered = true;
           sourceDb.pragma("wal_checkpoint(TRUNCATE)");
+          closeSourceDb();
         },
       });
 
@@ -146,7 +183,7 @@ describe("migrateExtensionRoot", () => {
         migrated.close();
       }
     } finally {
-      sourceDb.close();
+      closeSourceDb();
     }
   });
 
@@ -155,6 +192,13 @@ describe("migrateExtensionRoot", () => {
     const target = path.join(tmpDir, "pi-hermes-memory");
     fs.mkdirSync(legacy, { recursive: true });
     const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    let sourceDbOpen = true;
+    const closeSourceDb = () => {
+      if (!sourceDbOpen) return;
+      sourceDb.close();
+      sourceDbOpen = false;
+    };
+    let writeAttempted = false;
     let concurrentWriteCode = "";
     try {
       sourceDb.pragma("journal_mode = WAL");
@@ -163,12 +207,14 @@ describe("migrateExtensionRoot", () => {
 
       const result = await migrateExtensionRoot(legacy, target, {
         onDatabaseBackupProgress: () => {
-          if (concurrentWriteCode) return;
+          if (writeAttempted) return;
+          writeAttempted = true;
           try {
             sourceDb.prepare("INSERT INTO memories VALUES (?)").run("raced migration");
           } catch (error) {
             concurrentWriteCode = (error as { code?: string }).code ?? "unknown";
           }
+          closeSourceDb();
         },
       });
 
@@ -185,7 +231,159 @@ describe("migrateExtensionRoot", () => {
       }
       assert.equal(fs.existsSync(path.join(legacy, "sessions.db")), false);
     } finally {
+      closeSourceDb();
+    }
+  });
+
+  it("keeps recovery state when an owned target cannot be removed", async () => {
+    const legacy = path.join(tmpDir, "memory");
+    const target = path.join(tmpDir, "pi-hermes-memory");
+    fs.mkdirSync(legacy, { recursive: true });
+    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('raw generation')");
+    sourceDb.close();
+    const originalUnlink = fsPromises.unlink;
+    let firstPublishedTarget = "";
+    let publishes = 0;
+    fsPromises.unlink = async (filePath) => {
+      if (path.resolve(String(filePath)) === firstPublishedTarget) {
+        throw Object.assign(new Error("injected owned-target cleanup failure"), { code: "EACCES" });
+      }
+      return originalUnlink(filePath);
+    };
+
+    try {
+      const result = await migrateExtensionRoot(legacy, target, {
+        backupDatabase: async () => {
+          fs.writeFileSync(path.join(legacy, "sessions.db-wal"), "legacy wal", "utf-8");
+          fs.writeFileSync(path.join(legacy, "sessions.db-shm"), "legacy shm", "utf-8");
+          throw Object.assign(new Error("database disk image is malformed"), { code: "SQLITE_CORRUPT" });
+        },
+        publishDatabaseFile: async (source, destination) => {
+          publishes++;
+          if (publishes === 1) {
+            firstPublishedTarget = destination;
+            await fsPromises.rename(source, destination);
+            return;
+          }
+          throw new Error("injected second publication failure");
+        },
+      });
+
+      assert.equal(publishes, 2);
+      assert.equal(path.basename(firstPublishedTarget), "sessions.db-wal");
+      assert.match(result.criticalFailures[0].message, /injected second publication failure/);
+      assert.match(result.criticalFailures[0].message, /owned-target cleanup failure/);
+      assert.equal(fs.existsSync(firstPublishedTarget), true);
+      assert.equal(fs.existsSync(path.join(legacy, "sessions.db")), true);
+      assert.equal(fs.existsSync(path.join(target, ".sessions-db-migration-pending")), true);
+    } finally {
+      fsPromises.unlink = originalUnlink;
+    }
+  });
+
+  it("keeps migration pending when pending-marker cleanup fails", async () => {
+    const legacy = path.join(tmpDir, "memory");
+    const target = path.join(tmpDir, "pi-hermes-memory");
+    fs.mkdirSync(legacy, { recursive: true });
+    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('marker')");
+    sourceDb.close();
+    const marker = path.join(target, ".sessions-db-migration-pending");
+    const originalUnlink = fsPromises.unlink;
+    fsPromises.unlink = async (filePath) => {
+      if (path.resolve(String(filePath)) === marker) {
+        throw Object.assign(new Error("injected pending marker cleanup failure"), { code: "EACCES" });
+      }
+      return originalUnlink(filePath);
+    };
+
+    try {
+      const result = await migrateExtensionRoot(legacy, target);
+      assert.deepStrictEqual(result.criticalFailures.map(({ name }) => name), ["sessions.db"]);
+      assert.match(result.criticalFailures[0].message, /pending marker/i);
+      assert.equal(fs.existsSync(marker), true);
+      assert.equal(isDatabaseMigrationPending(legacy, target), true);
+      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      try {
+        assert.deepStrictEqual(migrated.prepare("SELECT value FROM retained").all(), [{ value: "marker" }]);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      fsPromises.unlink = originalUnlink;
+    }
+  });
+
+  it("reports temporary-directory cleanup failures as warnings", async () => {
+    const legacy = path.join(tmpDir, "memory");
+    const target = path.join(tmpDir, "pi-hermes-memory");
+    fs.mkdirSync(legacy, { recursive: true });
+    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('cleanup')");
+    sourceDb.close();
+    const originalRm = fsPromises.rm;
+    fsPromises.rm = async (filePath, options) => {
+      const basename = path.basename(String(filePath));
+      if (basename.startsWith(".sessions-db-migration-") || basename.startsWith(".sessions-db-retirement-")) {
+        throw Object.assign(new Error(`injected cleanup failure for ${basename}`), { code: "EACCES" });
+      }
+      return originalRm(filePath, options);
+    };
+
+    try {
+      const result = await migrateExtensionRoot(legacy, target);
+      assert.deepStrictEqual(result.criticalFailures, []);
+      assert.ok(result.warnings.some((warning) => warning.includes(".sessions-db-migration-")));
+      assert.ok(result.warnings.some((warning) => warning.includes(".sessions-db-retirement-")));
+      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      try {
+        assert.deepStrictEqual(migrated.prepare("SELECT value FROM retained").all(), [{ value: "cleanup" }]);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      fsPromises.rm = originalRm;
+    }
+  });
+
+  it("preserves the source when an open handle blocks Windows retirement", async () => {
+    const legacy = path.join(tmpDir, "memory");
+    const target = path.join(tmpDir, "pi-hermes-memory");
+    fs.mkdirSync(legacy, { recursive: true });
+    const sourceDb = new Database(path.join(legacy, "sessions.db"));
+    sourceDb.exec("CREATE TABLE retained (value TEXT); INSERT INTO retained VALUES ('open handle')");
+    let sourceDbOpen = true;
+    const closeSourceDb = () => {
+      if (!sourceDbOpen) return;
       sourceDb.close();
+      sourceDbOpen = false;
+    };
+
+    try {
+      const first = await migrateExtensionRoot(legacy, target);
+      if (process.platform === "win32") {
+        assert.equal(first.criticalFailures.length, 1);
+        assert.match(first.criticalFailures[0].message, /EBUSY|resource busy|locked/i);
+        assert.equal(fs.existsSync(path.join(legacy, "sessions.db")), true);
+        assert.equal(fs.existsSync(path.join(target, "sessions.db")), false);
+        assert.deepStrictEqual(sourceDb.prepare("SELECT value FROM retained").all(), [{ value: "open handle" }]);
+        closeSourceDb();
+
+        const retried = await migrateExtensionRoot(legacy, target);
+        assert.deepStrictEqual(retried.criticalFailures, []);
+      } else {
+        assert.deepStrictEqual(first.criticalFailures, []);
+      }
+
+      const migrated = new Database(path.join(target, "sessions.db"), { readonly: true });
+      try {
+        assert.deepStrictEqual(migrated.prepare("SELECT value FROM retained").all(), [{ value: "open handle" }]);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      closeSourceDb();
     }
   });
 

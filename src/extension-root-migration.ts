@@ -7,11 +7,15 @@ import { canonicalStoragePathSync } from "./store/canonical-storage-path.js";
 import { createRequire } from "node:module";
 import { isBunRuntime, loadBetterSqlite3 } from "./store/sqlite-native.js";
 
+type MigrationPragmaValue = string | number | bigint | boolean | Uint8Array | null | undefined;
+type MigrationPragmaRow = Record<string, MigrationPragmaValue>;
+type MigrationPragmaResult = MigrationPragmaValue | Array<MigrationPragmaRow | Uint8Array>;
+
 type MigrationDatabase = {
   exec: (sql: string) => void;
   prepare: (sql: string) => { get: (...args: unknown[]) => unknown; run: (...args: unknown[]) => unknown };
   close: () => void;
-  pragma: (query: string, options?: { simple?: boolean }) => unknown;
+  pragma: (query: string, options?: { simple?: boolean }) => MigrationPragmaResult;
   backup: (
     destination: string,
     options?: { progress?: () => void },
@@ -28,6 +32,28 @@ type BunDatabaseInstance = {
   prepare: (sql: string) => { get: (...args: unknown[]) => unknown; run: (...args: unknown[]) => unknown };
   close: () => void;
 };
+
+function isMigrationPragmaValue(value: unknown): value is MigrationPragmaValue {
+  return value === null || value === undefined || typeof value === "string" || typeof value === "number"
+    || typeof value === "bigint" || typeof value === "boolean" || value instanceof Uint8Array;
+}
+
+export function normalizePragmaResult(query: string, row: unknown, simple = false): MigrationPragmaResult {
+  if (row instanceof Uint8Array) return simple ? row : [row];
+  if (typeof row !== "object" || row === null) {
+    if (!simple) return [];
+    if (isMigrationPragmaValue(row)) return row;
+    throw new TypeError(`Unsupported SQLite PRAGMA result for ${query}`);
+  }
+  if (Array.isArray(row)) throw new TypeError(`Unsupported SQLite PRAGMA result for ${query}`);
+
+  const parsedRow: MigrationPragmaRow = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (!isMigrationPragmaValue(value)) throw new TypeError(`Unsupported SQLite PRAGMA result for ${query}`);
+    parsedRow[key] = value;
+  }
+  return simple ? Object.values(parsedRow)[0] : [parsedRow];
+}
 
 /**
  * bun:sqlite shim covering the slice of the better-sqlite3 API this migration
@@ -73,14 +99,13 @@ function createBunMigrationDatabaseCtor(): MigrationDatabaseCtor {
       this.db.close();
     }
 
-    pragma(query: string, options?: { simple?: boolean }): unknown {
+    pragma(query: string, options?: { simple?: boolean }): MigrationPragmaResult {
       if (query.includes("=")) {
         this.db.exec(`PRAGMA ${query}`);
         return undefined;
       }
       const row = this.db.prepare(`PRAGMA ${query}`).get();
-      if (typeof row !== "object" || row === null) return options?.simple ? row : [];
-      return options?.simple ? Object.values(row)[0] : [row];
+      return normalizePragmaResult(query, row, options?.simple === true);
     }
 
     /**
@@ -465,13 +490,39 @@ async function migrateDatabaseGeneration(
   let retired: string[] = [];
   let preserveRetirement = false;
   let keepPendingMarker = false;
+  const cleanupFailures: Array<{ message: string; critical: boolean }> = [];
+  const noteCleanupFailure = (operation: string, filePath: string, error: unknown, critical = false) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    cleanupFailures.push({ message: `${operation} failed for ${filePath}: ${detail}`, critical });
+  };
+  const isMissingCleanupPath = (error: unknown) =>
+    typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT";
   let writeLock: {
-    pragma: (query: string) => unknown;
+    pragma: (query: string) => MigrationPragmaResult;
     exec: (sql: string) => void;
     close: () => void;
   } | null = null;
+  const releaseWriteLock = (command: "COMMIT" | "ROLLBACK") => {
+    const currentWriteLock = writeLock;
+    if (!currentWriteLock) return;
+    try {
+      currentWriteLock.exec(command);
+      currentWriteLock.close();
+      writeLock = null;
+    } catch (error) {
+      keepPendingMarker = true;
+      throw error;
+    }
+  };
   let corruptGeneration = false;
   let generationNames = sourceNames;
+  const refreshGenerationNames = async () => {
+    const currentNames = await databaseFilesAt(legacyRoot);
+    if (!currentNames.includes("sessions.db")) {
+      throw new Error("legacy sessions.db disappeared before retirement");
+    }
+    generationNames = currentNames;
+  };
   try {
     await fs.writeFile(pendingMarker, `${process.pid}:${randomUUID()}\n`, { mode: 0o600 });
     await fs.mkdir(stagingDir, { mode: 0o700 });
@@ -485,7 +536,13 @@ async function migrateDatabaseGeneration(
     } catch (error) {
       if (!isDatabaseCorruption(error)) throw error;
       if (writeLock) {
-        try { writeLock.close(); } catch {}
+        try {
+          writeLock.close();
+        } catch (closeError) {
+          noteCleanupFailure("close corrupt source handle", source, closeError, true);
+          keepPendingMarker = true;
+          throw error;
+        }
         writeLock = null;
       }
       corruptGeneration = true;
@@ -505,10 +562,18 @@ async function migrateDatabaseGeneration(
         } catch (error) {
           if (!isDatabaseCorruption(error)) throw error;
           corruptGeneration = true;
-          try { await fs.unlink(staged); } catch {}
+          try {
+            await fs.unlink(staged);
+          } catch (cleanupError) {
+            if (!isMissingCleanupPath(cleanupError)) {
+              noteCleanupFailure("remove staged snapshot", staged, cleanupError);
+            }
+          }
         }
       }
       if (corruptGeneration) {
+        releaseWriteLock("ROLLBACK");
+        await refreshGenerationNames();
         try {
           retired = await moveDatabaseGeneration(generationNames, legacyRoot, retirementDir, retire);
         } catch (error) {
@@ -526,6 +591,9 @@ async function migrateDatabaseGeneration(
     }
 
     if (!corruptGeneration) {
+      // Windows cannot retire a SQLite file while its source connection remains open.
+      releaseWriteLock("COMMIT");
+      await refreshGenerationNames();
       try {
         retired = await moveDatabaseGeneration(generationNames, legacyRoot, retirementDir, retire);
       } catch (error) {
@@ -537,30 +605,33 @@ async function migrateDatabaseGeneration(
       published.set(target, await fileIdentity(target));
     }
 
-    if (writeLock) {
-      // Every generation file has already been moved out of legacyRoot, so this
-      // transaction can no longer guard anything and its database no longer
-      // exists at this path. bun:sqlite reports SQLITE_IOERR here where
-      // better-sqlite3 succeeds; either way a failed cleanup COMMIT must not
-      // roll back an otherwise completed migration.
-      // The connection is closed in `finally` either way.
-      try { writeLock.exec("COMMIT"); } catch {}
-    }
     result.moved += generationNames.length;
   } catch (error) {
     for (const [target, identity] of [...published.entries()].reverse()) {
-      try { await unlinkIfOwned(target, identity); } catch {}
+      try {
+        await unlinkIfOwned(target, identity);
+      } catch (cleanupError) {
+        if (!isMissingCleanupPath(cleanupError)) {
+          noteCleanupFailure("remove owned migration target", target, cleanupError, true);
+          keepPendingMarker = true;
+        }
+      }
     }
     let restoreFailures: string[] = [];
     if (retired.length > 0) {
       restoreFailures = await restoreDatabaseGeneration(retired, retirementDir, legacyRoot);
       preserveRetirement = restoreFailures.length > 0;
-      keepPendingMarker = preserveRetirement;
+      keepPendingMarker = keepPendingMarker || preserveRetirement;
     }
     const destinationPreserved = await pathEntryExists(path.join(targetRoot, "sessions.db"));
     if (destinationPreserved) keepPendingMarker = true;
     if (writeLock) {
-      try { writeLock.exec("ROLLBACK"); } catch {}
+      try {
+        writeLock.exec("ROLLBACK");
+      } catch (rollbackError) {
+        noteCleanupFailure("rollback source transaction", path.join(legacyRoot, "sessions.db"), rollbackError, true);
+        keepPendingMarker = true;
+      }
     }
     const baseMessage = error instanceof Error ? error.message : String(error);
     let message = restoreFailures.length > 0
@@ -578,14 +649,52 @@ async function migrateDatabaseGeneration(
     });
   } finally {
     if (writeLock) {
-      try { writeLock.close(); } catch {}
+      try {
+        writeLock.close();
+        writeLock = null;
+      } catch (closeError) {
+        noteCleanupFailure("close source database handle", path.join(legacyRoot, "sessions.db"), closeError, true);
+        keepPendingMarker = true;
+      }
     }
-    try { await fs.rm(stagingDir, { recursive: true, force: true }); } catch {}
+    try {
+      await fs.rm(stagingDir, { recursive: true, force: true });
+    } catch (cleanupError) {
+      if (!isMissingCleanupPath(cleanupError)) noteCleanupFailure("remove staging directory", stagingDir, cleanupError);
+    }
     if (!preserveRetirement) {
-      try { await fs.rm(retirementDir, { recursive: true, force: true }); } catch {}
+      try {
+        await fs.rm(retirementDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        if (!isMissingCleanupPath(cleanupError)) noteCleanupFailure("remove retirement directory", retirementDir, cleanupError);
+      }
     }
     if (!keepPendingMarker) {
-      try { await fs.unlink(pendingMarker); } catch {}
+      try {
+        await fs.unlink(pendingMarker);
+      } catch (cleanupError) {
+        if (!isMissingCleanupPath(cleanupError)) {
+          noteCleanupFailure("remove pending migration marker", pendingMarker, cleanupError, true);
+          keepPendingMarker = true;
+        }
+      }
+    }
+    for (const cleanupFailure of cleanupFailures) {
+      result.warnings.push(`${path.join(legacyRoot, "sessions.db")}: ${cleanupFailure.message}`);
+    }
+    const criticalCleanupFailures = cleanupFailures.filter(({ critical }) => critical).map(({ message }) => message);
+    if (criticalCleanupFailures.length > 0) {
+      const cleanupMessage = `cleanup failures: ${criticalCleanupFailures.join("; ")}`;
+      if (result.criticalFailures.length > 0) {
+        result.criticalFailures[0].message += `; ${cleanupMessage}`;
+      } else {
+        result.criticalFailures.push({
+          name: "sessions.db",
+          source: path.join(legacyRoot, "sessions.db"),
+          target: path.join(targetRoot, "sessions.db"),
+          message: cleanupMessage,
+        });
+      }
     }
   }
   } finally {
