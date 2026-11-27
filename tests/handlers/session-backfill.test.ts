@@ -109,6 +109,50 @@ describe('session backfill handler', () => {
     assert.equal(manualResult.sessionsIndexed, 0);
   });
 
+  it('passes configured exclusions to preflight and indexing, and reports skipped artifacts', async () => {
+    const state: SessionBackfillState = { inProgress: false, promise: null };
+    const callbacks: (() => void)[] = [];
+    const notifications: { message: string; level: string }[] = [];
+    let preflightExclusions: string[] | undefined;
+    let indexingOptions: unknown;
+
+    const scheduled = scheduleSessionBackfill(dbManager, sessionsDir, {
+      state,
+      sessionIndexExclude: ['temp-*'],
+      needsBackfillFn: (_db, _sessionsDir, _now, excludeDirs) => {
+        preflightExclusions = excludeDirs;
+        return true;
+      },
+      indexSessionsFn: (_db, _sessionsDir, options) => {
+        indexingOptions = options;
+        return {
+          sessionsProcessed: 0,
+          sessionsIndexed: 0,
+          sessionsSkipped: 0,
+          messagesIndexed: 0,
+          errors: [],
+          nonSessionSkipped: 1,
+        };
+      },
+      touchBackfillTimestampFn: () => {},
+      notify: (message, level) => notifications.push({ message, level }),
+      setTimeoutFn: (callback) => {
+        callbacks.push(callback);
+        return 0;
+      },
+    });
+
+    assert.equal(scheduled, true);
+    assert.deepStrictEqual(preflightExclusions, ['temp-*']);
+    const promise = state.promise;
+    assert.ok(promise);
+    callbacks[0]();
+    await promise;
+
+    assert.deepStrictEqual((indexingOptions as { excludeDirs?: string[] }).excludeDirs, ['temp-*']);
+    assert.match(notifications[0].message, /Non-session files skipped: 1/);
+  });
+
   it('does not mark backfill complete when startup parse limit is reached', async () => {
     const state: SessionBackfillState = { inProgress: false, promise: null };
     let touched = false;

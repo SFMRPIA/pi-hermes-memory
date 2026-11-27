@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { parseSessionFile, getSessionFiles, decodeProjectDir } from '../../src/store/session-parser.js';
+import * as sessionParser from '../../src/store/session-parser.js';
 
 describe('session-parser', () => {
   let tmpDir: string;
@@ -64,6 +65,16 @@ describe('session-parser', () => {
       assert.strictEqual(result.messages[0].content, 'Hello, how are you?');
       assert.strictEqual(result.messages[1].role, 'assistant');
       assert.strictEqual(result.messages[1].content, 'I am doing well, thank you!');
+    });
+
+    it('parses one leading BOM exactly like a plain session file', () => {
+      const plainPath = path.join(tmpDir, 'plain.jsonl');
+      const bomPath = path.join(tmpDir, 'bom.jsonl');
+      const header = JSON.stringify({ type: 'session', id: 'bom-session', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/bom' });
+      fs.writeFileSync(plainPath, header);
+      fs.writeFileSync(bomPath, `\uFEFF${header}`);
+
+      assert.deepStrictEqual(parseSessionFile(bomPath), parseSessionFile(plainPath));
     });
 
     it('should skip thinking blocks in assistant messages', () => {
@@ -235,6 +246,71 @@ describe('session-parser', () => {
     });
   });
 
+  describe('isSessionFile', () => {
+    function sniff(filePath: string): boolean {
+      const isSessionFile = (sessionParser as unknown as { isSessionFile?: (filePath: string) => boolean }).isSessionFile;
+      assert.strictEqual(typeof isSessionFile, 'function', 'sessionParser.isSessionFile must be exported');
+      return isSessionFile!(filePath);
+    }
+
+    it('distinguishes session headers, foreign files, and incomplete candidates', () => {
+      const realPath = path.join(tmpDir, 'real.jsonl');
+      const foreignPath = path.join(tmpDir, 'foreign.jsonl');
+      const malformedPath = path.join(tmpDir, 'malformed.jsonl');
+      const emptyPath = path.join(tmpDir, 'empty.jsonl');
+      const partialPath = path.join(tmpDir, 'partial.jsonl');
+      const missingPath = path.join(tmpDir, 'missing.jsonl');
+      fs.writeFileSync(realPath, `\uFEFF${JSON.stringify({ type: 'session', id: 's1' })}`);
+      fs.writeFileSync(foreignPath, `${JSON.stringify({ type: 'message', id: 'm1' })}\n`);
+      fs.writeFileSync(malformedPath, '{not-json}\n');
+      fs.writeFileSync(emptyPath, '');
+      fs.writeFileSync(partialPath, '{"type":"session"');
+
+      assert.strictEqual(sniff(realPath), true);
+      assert.strictEqual(sniff(foreignPath), false);
+      assert.strictEqual(sniff(malformedPath), false);
+      assert.strictEqual(sniff(emptyPath), false);
+      assert.strictEqual(sniff(partialPath), true, 'an incomplete header must reach the full parser');
+      assert.strictEqual(sniff(missingPath), true, 'open errors must reach the existing parse error path');
+    });
+
+    it('fails open for a valid session header longer than the 4KB sniff window', () => {
+      const longHeaderPath = path.join(tmpDir, 'long-header.jsonl');
+      const longHeader = JSON.stringify({
+        type: 'session', id: 'long', timestamp: '2026-05-03T00:00:00Z', cwd: `/work/${'x'.repeat(5000)}`,
+      });
+      fs.writeFileSync(longHeaderPath, longHeader);
+
+      assert.ok(Buffer.byteLength(longHeader) > 4096);
+      assert.strictEqual(sniff(longHeaderPath), true);
+    });
+  });
+
+  describe('session path exclusions', () => {
+    function isExcluded(sessionsDir: string, sessionFile: string, patterns: string[]): boolean {
+      const predicate = (sessionParser as unknown as {
+        isExcludedSessionPath?: (sessionsDir: string, sessionFile: string, patterns: readonly string[]) => boolean;
+      }).isExcludedSessionPath;
+      assert.strictEqual(typeof predicate, 'function', 'sessionParser.isExcludedSessionPath must be exported');
+      return predicate!(sessionsDir, sessionFile, patterns);
+    }
+
+    it('matches exact names and wildcards without path-prefix or regex false positives', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const candidate = path.join(sessionsDir, 'project+[1]', 'session.jsonl');
+      const sibling = path.join(`${sessionsDir}-copy`, 'project+[1]', 'session.jsonl');
+      const outside = path.join(tmpDir, 'outside', 'project+[1]', 'session.jsonl');
+      const rootFile = path.join(sessionsDir, 'project+[1].jsonl');
+
+      assert.strictEqual(isExcluded(sessionsDir, candidate, ['project+[1]']), true);
+      assert.strictEqual(isExcluded(sessionsDir, candidate, ['project*']), true);
+      assert.strictEqual(isExcluded(sessionsDir, candidate, ['project+1']), false);
+      assert.strictEqual(isExcluded(sessionsDir, sibling, ['project+[1]']), false);
+      assert.strictEqual(isExcluded(sessionsDir, outside, ['project+[1]']), false);
+      assert.strictEqual(isExcluded(sessionsDir, rootFile, ['project*']), false);
+    });
+  });
+
   describe('getSessionFiles', () => {
     it('should return empty array if directory does not exist', () => {
       const result = getSessionFiles('/nonexistent/path');
@@ -254,6 +330,23 @@ describe('session-parser', () => {
 
       const result = getSessionFiles(tmpDir);
       assert.strictEqual(result.length, 3);
+    });
+
+    it('should exclude exact and wildcard project directories but retain root-level files', () => {
+      const excluded = path.join(tmpDir, 'project+[1]');
+      const wildcardExcluded = path.join(tmpDir, 'project-two');
+      const included = path.join(tmpDir, 'included');
+      fs.mkdirSync(excluded);
+      fs.mkdirSync(wildcardExcluded);
+      fs.mkdirSync(included);
+      fs.writeFileSync(path.join(excluded, 'one.jsonl'), '{}');
+      fs.writeFileSync(path.join(wildcardExcluded, 'two.jsonl'), '{}');
+      fs.writeFileSync(path.join(included, 'three.jsonl'), '{}');
+      fs.writeFileSync(path.join(tmpDir, 'root.jsonl'), '{}');
+
+      const result = getSessionFiles(tmpDir, undefined, ['project+[1]', 'project-*']);
+      assert.deepStrictEqual(result.sort(), [path.join(included, 'three.jsonl'), path.join(tmpDir, 'root.jsonl')].sort());
+      assert.deepStrictEqual(getSessionFiles(tmpDir, 'project+[1]', ['project+[1]']), []);
     });
 
     it('should filter by project directory if specified', () => {

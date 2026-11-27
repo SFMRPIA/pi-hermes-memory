@@ -3,15 +3,19 @@
  */
 
 import path from 'node:path';
-import fs from 'node:fs';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DatabaseManager } from '../store/db.js';
 import { indexAllSessions, getSessionStats } from '../store/session-indexer.js';
+import { getSessionFiles, isSessionFile } from '../store/session-parser.js';
 import { AGENT_ROOT } from '../paths.js';
 
-const SESSIONS_DIR = process.env.PI_CODING_AGENT_SESSION_DIR || path.join(AGENT_ROOT, 'sessions');
+export interface IndexSessionsCommandOptions {
+  sessionsDir: string;
+  excludeDirs: readonly string[];
+}
 
-export function registerIndexSessionsCommand(pi: ExtensionAPI): void {
+export function registerIndexSessionsCommand(pi: ExtensionAPI, options: IndexSessionsCommandOptions): void {
+  const { sessionsDir, excludeDirs } = options;
   pi.registerCommand("memory-index-sessions", {
     description: "Import past Pi sessions into the search database",
     handler: async (_args, ctx: ExtensionCommandContext) => {
@@ -19,26 +23,27 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI): void {
       ctx.ui.notify('🔍 Scanning session directories...', 'info');
 
       try {
-        // Count sessions first for progress display
-        let totalFiles = 0;
-        let projectDirs: string[] = [];
-        if (fs.existsSync(SESSIONS_DIR)) {
-          projectDirs = fs.readdirSync(SESSIONS_DIR)
-            .filter(d => fs.statSync(path.join(SESSIONS_DIR, d)).isDirectory());
-          for (const dir of projectDirs) {
-            const files = fs.readdirSync(path.join(SESSIONS_DIR, dir))
-              .filter(f => f.endsWith('.jsonl'));
-            totalFiles += files.length;
-          }
-        }
+        const files = getSessionFiles(sessionsDir, undefined, excludeDirs);
+        const sessionFiles = files.filter(isSessionFile);
+        const projectDirs = new Set(sessionFiles.flatMap((file) => {
+          const relative = path.relative(sessionsDir, file);
+          return relative.includes(path.sep) ? [relative.split(path.sep)[0]] : [];
+        }));
+        const nonSessionFiles = files.length - sessionFiles.length;
+        const nonSessionSuffix = nonSessionFiles > 0
+          ? ` (${nonSessionFiles} non-session files will be skipped)`
+          : '';
 
-        ctx.ui.notify(`📁 Found ${totalFiles} session files across ${projectDirs.length} projects\n⏳ Indexing...`, 'info');
+        ctx.ui.notify(
+          `📁 Found ${sessionFiles.length} session files across ${projectDirs.size} projects${nonSessionSuffix}\n⏳ Indexing...`,
+          'info',
+        );
 
         const memoryDir = path.join(AGENT_ROOT, 'pi-hermes-memory');
         const dbManager = new DatabaseManager(memoryDir);
 
         try {
-          const result = indexAllSessions(dbManager, SESSIONS_DIR);
+          const result = indexAllSessions(dbManager, sessionsDir, undefined, excludeDirs);
           const stats = getSessionStats(dbManager);
 
           let output = `\n✅ Session indexing complete!\n\n`;
@@ -46,7 +51,10 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI): void {
           output += `├─ Sessions processed: ${result.sessionsProcessed}\n`;
           output += `├─ Sessions indexed: ${result.sessionsIndexed}\n`;
           output += `├─ Sessions skipped (already indexed): ${result.sessionsSkipped}\n`;
-          output += `└─ Messages indexed: ${result.messagesIndexed}\n`;
+          output += `├─ Messages indexed: ${result.messagesIndexed}\n`;
+          if (result.nonSessionSkipped) {
+            output += `└─ Non-session files skipped: ${result.nonSessionSkipped}\n`;
+          }
 
           if (stats.projects.length > 0) {
             output += `\n📁 Projects indexed:\n`;

@@ -42,6 +42,33 @@ describe("loadConfig", () => {
     assert.strictEqual(config.llmThinkingOverride, undefined);
     assert.strictEqual(config.standingInstructionsEnabled, true);
     assert.strictEqual(config.quickCheckOnOpen, true);
+    assert.deepStrictEqual(config.sessionIndexExclude, []);
+  });
+
+  it("trims valid sessionIndexExclude names and warns once for invalid entries", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (message?: unknown) => { warnings.push(String(message)); };
+    try {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({
+        sessionIndexExclude: [" project-a ", "project-*", "", "../outside", "two\\\\parts", ".."],
+      }));
+
+      assert.deepStrictEqual(loadConfig(TEST_CONFIG_PATH).sessionIndexExclude, ["project-a", "project-*"]);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /^⚠️ Ignoring invalid sessionIndexExclude entries:/);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  it("uses no sessionIndexExclude entries for non-arrays or mixed-type arrays", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const value of [null, "project-a", ["project-a", 3]]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ sessionIndexExclude: value }));
+      assert.deepStrictEqual(loadConfig(TEST_CONFIG_PATH).sessionIndexExclude, []);
+    }
   });
 
   it("parses consolidationChunking / consolidationChunkChars with the min-500 guard", () => {

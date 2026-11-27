@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — fork port of upstream v0.11.0 first batch
+
+### Added
+
+- **`sessionIndexExclude`** (upstream [#223](https://github.com/chandra447/pi-hermes-memory/pull/223)): skip selected first-level project directories during session discovery and indexing, with exact-name and `*` wildcard matching.
+
+### Fixed
+
+- **Safer memory replacements** ([#306](https://github.com/chandra447/pi-hermes-memory/pull/306), [#308](https://github.com/chandra447/pi-hermes-memory/pull/308)): replacements now refuse to drop unrelated facts from multi-fact entries or create exact duplicate bodies; failure duplicates are checked only within the affected project scope. Metadata decoding now correctly strips trailing metadata from multiline entry bodies.
+- **Session indexing** (upstream [#223](https://github.com/chandra447/pi-hermes-memory/pull/223)): non-session JSONL artifacts no longer consume the startup indexing cap or appear as parse errors; BOM-prefixed sessions parse normally. Exclusions apply to manual, startup, live, and final shutdown indexing, and do not delete existing indexed rows.
+- **Live-index shutdown safety** (upstream [#318](https://github.com/chandra447/pi-hermes-memory/pull/318)): shutdown closes that extension registration's scheduler before final file indexing; queued callbacks then skip database work but still settle their promises, while final session and metadata writes remain independent.
+
 ## [Unreleased] — fork port of upstream #293
 
 ### Improved

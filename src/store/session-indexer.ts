@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { DEFAULT_MAX_MESSAGE_CONTENT_LENGTH } from '../constants.js';
 import { DatabaseManager } from './db.js';
-import { parseSessionFile, getSessionFiles, type ParsedSession } from './session-parser.js';
+import { parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } from './session-parser.js';
 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -25,6 +25,7 @@ export interface BulkIndexResult {
   messagesIndexed: number;
   errors: string[];
   reachedLimit?: boolean;
+  nonSessionSkipped?: number;
 }
 
 interface SessionFileMetadata {
@@ -36,6 +37,7 @@ interface SessionFileMetadata {
 export interface IncrementalIndexOptions {
   projectDir?: string;
   maxFilesToIndex?: number;
+  excludeDirs?: readonly string[];
 }
 
 export function truncateMessageContent(
@@ -282,7 +284,16 @@ function emptyBulkIndexResult(): BulkIndexResult {
   };
 }
 
-function indexSessionFile(dbManager: DatabaseManager, file: string, result: BulkIndexResult): void {
+function indexSessionFile(
+  dbManager: DatabaseManager,
+  file: string,
+  result: BulkIndexResult,
+  alreadySniffed = false,
+): void {
+  if (!alreadySniffed && !isSessionFile(file)) {
+    result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+    return;
+  }
   result.sessionsProcessed++;
 
   const session = parseSessionFile(file);
@@ -312,9 +323,10 @@ function indexSessionFile(dbManager: DatabaseManager, file: string, result: Bulk
 export function indexAllSessions(
   dbManager: DatabaseManager,
   sessionsDir: string,
-  projectDir?: string
+  projectDir?: string,
+  excludeDirs: readonly string[] = [],
 ): BulkIndexResult {
-  const files = getSessionFiles(sessionsDir, projectDir);
+  const files = getSessionFiles(sessionsDir, projectDir, excludeDirs);
   const result = emptyBulkIndexResult();
 
   for (const file of files) {
@@ -340,7 +352,7 @@ export function indexChangedSessions(
   sessionsDir: string,
   options: IncrementalIndexOptions = {},
 ): BulkIndexResult {
-  const files = getSessionFiles(sessionsDir, options.projectDir);
+  const files = getSessionFiles(sessionsDir, options.projectDir, options.excludeDirs);
   const maxFilesToIndex = options.maxFilesToIndex ?? 50;
   const result = emptyBulkIndexResult();
 
@@ -352,6 +364,10 @@ export function indexChangedSessions(
   // historical files that fill the per-startup cap in filesystem order.
   const changed: SessionFileMetadata[] = [];
   for (const file of files) {
+    if (!isSessionFile(file)) {
+      result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+      continue;
+    }
     try {
       const metadata = getSessionFileMetadata(file);
       if (storedSessionFileMatches(dbManager, metadata)) {
@@ -372,7 +388,7 @@ export function indexChangedSessions(
       break;
     }
     try {
-      indexSessionFile(dbManager, metadata.path, result);
+      indexSessionFile(dbManager, metadata.path, result, true);
     } catch (err) {
       result.errors.push(`Error indexing ${metadata.path}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -384,8 +400,8 @@ export function indexChangedSessions(
 /**
  * Cheaply count session JSONL files in the same scope indexAllSessions scans.
  */
-export function countSessionFiles(sessionsDir: string): number {
-  return getSessionFiles(sessionsDir).length;
+export function countSessionFiles(sessionsDir: string, excludeDirs: readonly string[] = []): number {
+  return getSessionFiles(sessionsDir, undefined, excludeDirs).filter(isSessionFile).length;
 }
 
 function getLastBackfillTimestamp(dbManager: DatabaseManager): string | null {
@@ -407,9 +423,14 @@ function isRecentBackfillTimestamp(value: string | null, nowMs: number): boolean
  * The check stays cheap: it compares file counts and stored file size/mtime
  * metadata. Full JSONL parsing is left to the scheduled incremental backfill.
  */
-export function needsBackfill(dbManager: DatabaseManager, sessionsDir: string, now = new Date()): boolean {
+export function needsBackfill(
+  dbManager: DatabaseManager,
+  sessionsDir: string,
+  now = new Date(),
+  excludeDirs: readonly string[] = [],
+): boolean {
   const db = dbManager.getDb();
-  const files = getSessionFiles(sessionsDir);
+  const files = getSessionFiles(sessionsDir, undefined, excludeDirs).filter(isSessionFile);
   const indexed = db.prepare('SELECT COUNT(*) as count FROM sessions').get() as { count: number };
 
   if (files.length > indexed.count) {

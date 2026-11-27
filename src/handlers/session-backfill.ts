@@ -31,13 +31,17 @@ export interface ScheduleSessionBackfillOptions {
   needsBackfillFn?: typeof needsBackfill;
   indexSessionsFn?: typeof indexChangedSessions;
   maxFilesToIndex?: number;
+  sessionIndexExclude?: readonly string[];
   touchBackfillTimestampFn?: typeof touchBackfillTimestamp;
 }
 
 function formatBackfillResult(result: BulkIndexResult): string {
   const errorSuffix = result.errors.length > 0 ? ` (${result.errors.length} file error${result.errors.length === 1 ? '' : 's'})` : '';
   const limitSuffix = result.reachedLimit ? ' (startup limit reached)' : '';
-  return `🧠 Session backfill complete: ${result.sessionsIndexed} indexed, ${result.sessionsSkipped} skipped, ${result.messagesIndexed} messages${errorSuffix}${limitSuffix}.`;
+  const nonSessionSuffix = result.nonSessionSkipped
+    ? `; Non-session files skipped: ${result.nonSessionSkipped}`
+    : '';
+  return `🧠 Session backfill complete: ${result.sessionsIndexed} indexed, ${result.sessionsSkipped} skipped, ${result.messagesIndexed} messages${nonSessionSuffix}${errorSuffix}${limitSuffix}.`;
 }
 
 function notifyBestEffort(notify: NotifyFn | undefined, message: string, level: NotifyLevel): void {
@@ -67,6 +71,7 @@ export function scheduleSessionBackfill(
   const needsBackfillFn = options.needsBackfillFn ?? needsBackfill;
   const indexSessionsFn = options.indexSessionsFn ?? indexChangedSessions;
   const maxFilesToIndex = options.maxFilesToIndex ?? SESSION_BACKFILL_MAX_FILES;
+  const sessionIndexExclude = options.sessionIndexExclude ?? [];
   const touchBackfillTimestampFn = options.touchBackfillTimestampFn ?? touchBackfillTimestamp;
 
   if (state.inProgress) {
@@ -74,7 +79,7 @@ export function scheduleSessionBackfill(
   }
 
   try {
-    if (!needsBackfillFn(dbManager, sessionsDir)) {
+    if (!needsBackfillFn(dbManager, sessionsDir, new Date(), sessionIndexExclude)) {
       return false;
     }
   } catch (err) {
@@ -90,7 +95,7 @@ export function scheduleSessionBackfill(
   state.promise = new Promise<void>((resolve) => {
     setTimeoutFn(() => {
       try {
-        const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex });
+        const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex, excludeDirs: sessionIndexExclude });
         if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
         notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
       } catch (err) {

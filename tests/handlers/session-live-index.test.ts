@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { DatabaseManager } from '../../src/store/db.js';
 import {
+  closeLiveSessionIndex,
   scheduleLiveSessionIndex,
   waitForLiveSessionIndex,
   type SessionLiveIndexState,
@@ -21,6 +22,11 @@ describe('session live indexing handler', () => {
 
   afterEach(() => {
     dbManager.close();
+    const recoveryLockDb = path.join(tmpDir, 'memory', '.pi-hermes-locks.sqlite');
+    if (process.platform === 'win32' && fs.existsSync(recoveryLockDb)) {
+      // The shared recovery-lock connection remains open until process exit.
+      return;
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -97,6 +103,68 @@ describe('session live indexing handler', () => {
 
     assert.equal(dbManager.getStats().sessions, 1);
     assert.equal(dbManager.getStats().messages, 2);
+  });
+
+  it('does not schedule a closed state and allows a fresh state to schedule', async () => {
+    const closedState: SessionLiveIndexState = { inProgress: false, promise: null };
+    closeLiveSessionIndex(closedState);
+    let timerCalls = 0;
+
+    assert.equal(scheduleLiveSessionIndex(dbManager, createSnapshot([]), {
+      state: closedState,
+      setTimeoutFn: () => {
+        timerCalls++;
+        return 0;
+      },
+    }), false);
+    assert.equal(timerCalls, 0);
+
+    const freshState: SessionLiveIndexState = { inProgress: false, promise: null };
+    const callbacks: Array<() => void> = [];
+    assert.equal(scheduleLiveSessionIndex(dbManager, createSnapshot([]), {
+      state: freshState,
+      delayMs: 0,
+      setTimeoutFn: (callback) => {
+        callbacks.push(callback);
+        return 0;
+      },
+    }), true);
+    const promise = freshState.promise;
+    callbacks[0]();
+    await promise;
+    assert.equal(freshState.inProgress, false);
+  });
+
+  it('settles a queued callback without database work after close', async () => {
+    const state: SessionLiveIndexState = { inProgress: false, promise: null };
+    let callback!: () => void;
+    let databaseCalls = 0;
+    let indexCalls = 0;
+    const fakeDbManager = {
+      withCorruptionRecovery: () => { databaseCalls++; },
+    } as unknown as DatabaseManager;
+
+    assert.equal(scheduleLiveSessionIndex(fakeDbManager, createSnapshot([]), {
+      state,
+      indexLiveSessionFn: () => {
+        indexCalls++;
+        return null;
+      },
+      setTimeoutFn: (scheduled) => {
+        callback = scheduled;
+        return 0;
+      },
+    }), true);
+    const promise = state.promise;
+    closeLiveSessionIndex(state);
+    closeLiveSessionIndex(state);
+    callback();
+    await promise;
+
+    assert.equal(databaseCalls, 0);
+    assert.equal(indexCalls, 0);
+    assert.equal(state.inProgress, false);
+    assert.equal(state.promise, null);
   });
 
   it('indexes appended messages for an already indexed resumed session', async () => {

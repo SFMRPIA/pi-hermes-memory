@@ -200,7 +200,7 @@ describe('session-indexer', () => {
       fs.mkdirSync(projDir, { recursive: true });
 
       // Invalid file (no session entry)
-      fs.writeFileSync(path.join(projDir, 'invalid.jsonl'), '{"type":"message","id":"m1"}');
+      fs.writeFileSync(path.join(projDir, 'invalid.jsonl'), '{"type":"session"}');
 
       const result = indexAllSessions(dbManager, sessionsDir);
       assert.strictEqual(result.sessionsProcessed, 1);
@@ -219,6 +219,26 @@ describe('session-indexer', () => {
     it('should handle non-existent sessions directory', () => {
       const result = indexAllSessions(dbManager, '/nonexistent/path');
       assert.strictEqual(result.sessionsProcessed, 0);
+    });
+
+    it('excludes configured project directories during manual indexing', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const includedDir = path.join(sessionsDir, 'project-a');
+      const excludedDir = path.join(sessionsDir, 'temp-project');
+      fs.mkdirSync(includedDir, { recursive: true });
+      fs.mkdirSync(excludedDir, { recursive: true });
+      fs.writeFileSync(path.join(includedDir, 'included.jsonl'), JSON.stringify({
+        type: 'session', id: 'included', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/included',
+      }));
+      fs.writeFileSync(path.join(excludedDir, 'excluded.jsonl'), JSON.stringify({
+        type: 'session', id: 'excluded', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/excluded',
+      }));
+
+      const result = indexAllSessions(dbManager, sessionsDir, undefined, ['temp-*']);
+
+      assert.strictEqual(result.sessionsIndexed, 1);
+      assert.strictEqual(dbManager.getStats().sessions, 1);
+      assert.strictEqual(countSessionFiles(sessionsDir, ['temp-*']), 1);
     });
   });
 
@@ -317,6 +337,32 @@ describe('session-indexer', () => {
       // The newer file should be the one indexed.
       const indexed = dbManager.getDb().prepare('SELECT id FROM sessions').all() as { id: string }[];
       assert.deepStrictEqual(indexed.map((r) => r.id), ['newer']);
+    });
+
+    it('skips newer foreign JSONL artifacts before applying the startup cap', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const olderSession = path.join(sessionsDir, 'project-a', 'older.jsonl');
+      const newerArtifact = path.join(sessionsDir, 'project-a', 'helper.jsonl');
+      writeJsonlSession(olderSession, 'older');
+      const past = new Date(Date.now() - 120_000);
+      fs.utimesSync(olderSession, past, past);
+      fs.writeFileSync(newerArtifact, JSON.stringify({ type: 'message', id: 'helper' }));
+
+      const result = indexChangedSessions(dbManager, sessionsDir, { maxFilesToIndex: 1 });
+
+      assert.strictEqual(result.sessionsProcessed, 1);
+      assert.strictEqual(result.sessionsIndexed, 1);
+      assert.strictEqual((result as { nonSessionSkipped?: number }).nonSessionSkipped, 1);
+      assert.notStrictEqual(result.reachedLimit, true, 'one eligible file at the cap is not an over-limit result');
+      assert.strictEqual(result.errors.length, 0);
+      assert.deepStrictEqual(
+        dbManager.getDb().prepare('SELECT id FROM sessions').all(),
+        [{ id: 'older' }],
+      );
+      assert.strictEqual(
+        dbManager.getDb().prepare('SELECT path FROM session_files WHERE path = ?').get(newerArtifact),
+        undefined,
+      );
     });
   });
 
@@ -472,6 +518,33 @@ describe('session-indexer', () => {
       fs.writeFileSync(path.join(sessionsDir, 'project-b', 'notes.txt'), 'not a session');
 
       assert.strictEqual(countSessionFiles(sessionsDir), 2);
+    });
+
+    it('counts only real session files and applies project exclusions', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      writeJsonlSession(sessionsDir, 'included', 's1');
+      writeJsonlSession(sessionsDir, 'excluded', 's2');
+      fs.writeFileSync(path.join(sessionsDir, 'included', 'helper.jsonl'), JSON.stringify({ type: 'tool_state' }));
+      fs.writeFileSync(path.join(sessionsDir, 'root.jsonl'), JSON.stringify({
+        type: 'session', id: 'root-session', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/root',
+      }));
+
+      assert.strictEqual(countSessionFiles(sessionsDir), 3);
+      assert.strictEqual(countSessionFiles(sessionsDir, ['excluded']), 2);
+    });
+
+    it('does not schedule backfill for only foreign artifacts and excluded sessions', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const excludedDir = path.join(sessionsDir, 'excluded');
+      fs.mkdirSync(excludedDir, { recursive: true });
+      fs.writeFileSync(path.join(excludedDir, 's1.jsonl'), JSON.stringify({
+        type: 'session', id: 's1', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/excluded',
+      }));
+      fs.writeFileSync(path.join(sessionsDir, 'artifact.jsonl'), JSON.stringify({ type: 'message', id: 'artifact' }));
+      const now = new Date('2026-05-03T01:00:00Z');
+      touchBackfillTimestamp(dbManager, new Date('2026-05-03T00:30:00Z'));
+
+      assert.strictEqual(needsBackfill(dbManager, sessionsDir, now, ['excluded']), false);
     });
 
     it('needsBackfill is true when session file count exceeds indexed sessions', () => {

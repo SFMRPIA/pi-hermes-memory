@@ -79,6 +79,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   nudgeToolCalls: DEFAULT_NUDGE_TOOL_CALLS,
   projectsMemoryDir: DEFAULT_PROJECTS_MEMORY_DIR,
   sessionSearch: { variant: "legacy" },
+  sessionIndexExclude: [],
   quickCheckOnOpen: true,
 };
 
@@ -133,6 +134,22 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
       if (isStringArray(parsed.correctionWeakPatterns)) config.correctionWeakPatterns = parsed.correctionWeakPatterns;
       if (isStringArray(parsed.correctionNegativePatterns)) config.correctionNegativePatterns = parsed.correctionNegativePatterns;
       if (isStringArray(parsed.correctionDirectiveWords)) config.correctionDirectiveWords = parsed.correctionDirectiveWords;
+      if (isStringArray(parsed.sessionIndexExclude)) {
+        const accepted: string[] = [];
+        const rejected: string[] = [];
+        for (const entry of parsed.sessionIndexExclude) {
+          const trimmed = entry.trim();
+          if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "..") {
+            rejected.push(entry);
+          } else {
+            accepted.push(trimmed);
+          }
+        }
+        config.sessionIndexExclude = accepted;
+        if (rejected.length > 0) {
+          console.warn(`⚠️ Ignoring invalid sessionIndexExclude entries: ${JSON.stringify(rejected)}`);
+        }
+      }
       if (typeof parsed.consolidationChunking === "boolean") {
         config.consolidationChunking = parsed.consolidationChunking;
       }

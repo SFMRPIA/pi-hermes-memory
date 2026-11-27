@@ -30,8 +30,14 @@ import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager } from "./store/db.js";
 import { indexSession, upsertSessionFileMetadata } from "./store/session-indexer.js";
 import { scheduleSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-backfill.js";
-import { scheduleLiveSessionIndex, waitForLiveSessionIndex, SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-live-index.js";
-import { parseSessionFile } from "./store/session-parser.js";
+import {
+  closeLiveSessionIndex,
+  scheduleLiveSessionIndex,
+  waitForLiveSessionIndex,
+  SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS,
+  type SessionLiveIndexState,
+} from "./handlers/session-live-index.js";
+import { isExcludedSessionPath, parseSessionFile } from "./store/session-parser.js";
 import { registerMemoryTool } from "./tools/memory-tool.js";
 import { registerSkillTool } from "./tools/skill-tool.js";
 import { registerSessionSearchTool } from "./tools/session-search-tool.js";
@@ -136,7 +142,8 @@ export default function (pi: ExtensionAPI) {
       }
     });
   }
-  const sessionsDir = path.join(agentRoot, "sessions");
+  const sessionsDir = process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentRoot, "sessions");
+  const liveSessionIndexState: SessionLiveIndexState = { inProgress: false, promise: null };
 
   const refreshSkillProjectContext = (cwd?: string) => {
     const resource = resolveProjectSkillDiscovery(skillStore, config.projectsMemoryDir, cwd);
@@ -202,6 +209,7 @@ export default function (pi: ExtensionAPI) {
     if (standingStore) await standingStore.load();
 
     if (persistenceInitialized) scheduleSessionBackfill(dbManager, sessionsDir, {
+      sessionIndexExclude: config.sessionIndexExclude ?? [],
       notify: (message, level) => {
         const ui = (ctx as { ui?: { notify?: (message: string, level?: string) => void } }).ui;
         if (ui?.notify) {
@@ -421,7 +429,10 @@ export default function (pi: ExtensionAPI) {
 
   // ── 10. Live session indexing ──
   pi.on("message_end", async (_event, ctx) => {
+    const sessionFile = ctx.sessionManager.getSessionFile?.();
+    if (sessionFile && isExcludedSessionPath(sessionsDir, sessionFile, config.sessionIndexExclude ?? [])) return;
     scheduleLiveSessionIndex(dbManager, ctx.sessionManager, {
+      state: liveSessionIndexState,
       onError: (err) => console.warn(`⚠️ Live session indexing failed: ${err instanceof Error ? err.message : String(err)}`),
     });
   });
@@ -429,7 +440,10 @@ export default function (pi: ExtensionAPI) {
   // ── 11. SQLite session search + extended memory ──
   registerSessionSearchTool(pi, dbManager, config.sessionSearch ?? { variant: "legacy" });
   registerMemorySearchTool(pi, dbManager, config.memorySearchRecencyWeight, config);
-  registerIndexSessionsCommand(pi);
+  registerIndexSessionsCommand(pi, {
+    sessionsDir,
+    excludeDirs: config.sessionIndexExclude ?? [],
+  });
 
   // ── 12. Auto-index session on shutdown ──
   // Registered last, so this runs after the session-flush shutdown handler and
@@ -443,9 +457,14 @@ export default function (pi: ExtensionAPI) {
   // DB-writing session_shutdown handler after this block — it would run after
   // close() and silently no-op.
   pi.on("session_shutdown", async (_event, ctx) => {
+    closeLiveSessionIndex(liveSessionIndexState);
     try {
       const sessionFile = ctx.sessionManager.getSessionFile();
-      if (sessionFile && require("node:fs").existsSync(sessionFile)) {
+      if (
+        sessionFile
+        && !isExcludedSessionPath(sessionsDir, sessionFile, config.sessionIndexExclude ?? [])
+        && fs.existsSync(sessionFile)
+      ) {
         const sessionData = parseSessionFile(sessionFile);
         if (sessionData) {
           dbManager.withCorruptionRecovery(() => {
@@ -464,7 +483,7 @@ export default function (pi: ExtensionAPI) {
       try {
         await Promise.all([
           waitForSessionBackfill(SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS),
-          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS),
+          waitForLiveSessionIndex(SESSION_LIVE_INDEX_SHUTDOWN_TIMEOUT_MS, liveSessionIndexState),
         ]);
       } catch {
         // Best effort only — shutdown should not be held up by indexing errors.

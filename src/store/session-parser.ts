@@ -96,8 +96,40 @@ function extractToolCalls(content: unknown): string[] | undefined {
  * @param filePath — Path to the .jsonl file
  * @returns Parsed session data, or null if the file is invalid
  */
+function stripLeadingBom(text: string): string {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
+
+export function isSessionFile(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buffer = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    if (bytesRead === 0) return false;
+
+    const text = stripLeadingBom(buffer.subarray(0, bytesRead).toString('utf-8'));
+    const newline = text.indexOf('\n');
+    const firstLine = (newline === -1 ? text : text.slice(0, newline)).trim();
+    if (!firstLine) return false;
+
+    try {
+      const entry: unknown = JSON.parse(firstLine);
+      return entry !== null && typeof entry === 'object' && (entry as { type?: unknown }).type === 'session';
+    } catch {
+      return newline === -1;
+    }
+  } catch {
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
 export function parseSessionFile(filePath: string): ParsedSession | null {
-  const content = fs.readFileSync(filePath, 'utf-8');
+  const content = stripLeadingBom(fs.readFileSync(filePath, 'utf-8'));
   const lines = content.split('\n').filter(line => line.trim());
 
   if (lines.length === 0) return null;
@@ -170,8 +202,31 @@ export function parseSessionFile(filePath: string): ParsedSession | null {
  * @param projectDir — Optional: specific project directory name (e.g., "--Users-...--")
  * @returns Array of file paths
  */
-export function getSessionFiles(sessionsDir: string, projectDir?: string): string[] {
+function matchesExcludePattern(name: string, patterns: readonly string[]): boolean {
+  return patterns.some((pattern) => {
+    const escaped = pattern.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+    return new RegExp(`^${escaped}$`).test(name);
+  });
+}
+
+export function isExcludedSessionPath(
+  sessionsDir: string,
+  sessionFile: string,
+  excludeDirs: readonly string[],
+): boolean {
+  const relative = path.relative(path.resolve(sessionsDir), path.resolve(sessionFile));
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+  const segments = relative.split(path.sep);
+  return segments.length > 1 && matchesExcludePattern(segments[0], excludeDirs);
+}
+
+export function getSessionFiles(
+  sessionsDir: string,
+  projectDir?: string,
+  excludeDirs: readonly string[] = [],
+): string[] {
   if (projectDir) {
+    if (matchesExcludePattern(projectDir, excludeDirs)) return [];
     const dir = path.join(sessionsDir, projectDir);
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir)
@@ -186,6 +241,7 @@ export function getSessionFiles(sessionsDir: string, projectDir?: string): strin
     const entryPath = path.join(sessionsDir, entry);
     const stat = fs.statSync(entryPath);
     if (stat.isDirectory()) {
+      if (matchesExcludePattern(entry, excludeDirs)) continue;
       // Scan .jsonl files inside project subdirectories
       for (const f of fs.readdirSync(entryPath)) {
         if (f.endsWith('.jsonl')) {

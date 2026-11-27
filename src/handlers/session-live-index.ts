@@ -11,12 +11,17 @@ type SessionManagerSnapshot = Parameters<typeof indexLiveSession>[1];
 export interface SessionLiveIndexState {
   inProgress: boolean;
   promise: Promise<void> | null;
+  closed?: boolean;
 }
 
 export const sessionLiveIndexState: SessionLiveIndexState = {
   inProgress: false,
   promise: null,
 };
+
+export function closeLiveSessionIndex(state: SessionLiveIndexState): void {
+  state.closed = true;
+}
 
 export interface ScheduleLiveSessionIndexOptions {
   state?: SessionLiveIndexState;
@@ -40,7 +45,7 @@ export function scheduleLiveSessionIndex(
   options: ScheduleLiveSessionIndexOptions = {},
 ): boolean {
   const state = options.state ?? sessionLiveIndexState;
-  if (state.inProgress) {
+  if (state.closed || state.inProgress) {
     return false;
   }
 
@@ -52,6 +57,7 @@ export function scheduleLiveSessionIndex(
   state.promise = new Promise<void>((resolve) => {
     setTimeoutFn(() => {
       try {
+        if (state.closed) return;
         dbManager.withCorruptionRecovery(() => {
           indexLiveSessionFn(dbManager, sessionManager);
         });
