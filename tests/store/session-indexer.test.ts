@@ -52,6 +52,140 @@ describe('session-indexer', () => {
     };
   }
 
+  async function loadEphemeralReviewPruner(): Promise<(manager: DatabaseManager) => number> {
+    const indexer = await import('../../src/store/session-indexer.js');
+    const prune = (indexer as unknown as {
+      pruneEphemeralReviewSessions?: (manager: DatabaseManager) => number;
+    }).pruneEphemeralReviewSessions;
+    assert.ok(prune, 'session indexer should export pruneEphemeralReviewSessions');
+    return prune;
+  }
+
+  describe('pruneEphemeralReviewSessions', () => {
+    const countFtsMatches = (token: string) => (
+      dbManager.getDb()
+        .prepare('SELECT COUNT(*) AS count FROM message_fts WHERE message_fts MATCH ?')
+        .get(token) as { count: number }
+    ).count;
+
+    const promptWrapper = (filePath: string) => `<file name="${filePath}">`;
+    const reviewSession = (id: string, userContent: string, assistantContent = `reply ${id}`) =>
+      createTestSession({
+        id,
+        messages: [
+          { id: `${id}-user`, role: 'user', content: userContent, timestamp: '2026-05-03T00:01:00Z' },
+          { id: `${id}-assistant`, role: 'assistant', content: assistantContent, timestamp: '2026-05-03T00:02:00Z' },
+        ],
+      });
+
+    it('prunes path wrappers across OS formats, but keeps normal, assistant-only, bare-marker, and file-backed sessions', async () => {
+      const ephemeralToken = 'ephemeralreviewmarker';
+      const ephemeralPaths = [
+        '/tmp/pi-hermes-prompt-linux-123/prompt.md',
+        '/var/folders/xy/T/pi-hermes-prompt-mac-456/prompt.md',
+        'C:\\Users\\test\\AppData\\Local\\Temp\\pi-hermes-prompt-win-789\\prompt.md',
+      ];
+      ephemeralPaths.forEach((filePath, index) => {
+        indexSession(dbManager, reviewSession(
+          `ephemeral-${index}`,
+          `${promptWrapper(filePath)}\\n${ephemeralToken}`,
+          `assistant response ${ephemeralToken}`,
+        ));
+      });
+
+      const fileBackedPath = path.join(tmpDir, 'sessions', 'file-backed.jsonl');
+      fs.mkdirSync(path.dirname(fileBackedPath), { recursive: true });
+      fs.writeFileSync(fileBackedPath, 'persisted session');
+      indexSession(dbManager, reviewSession(
+        'file-backed',
+        `${promptWrapper(ephemeralPaths[0])}\\nfilebackedreviewmarker`,
+        'reply filebackedreviewmarker',
+      ));
+      upsertSessionFileMetadata(dbManager, fileBackedPath, 'file-backed');
+
+      indexSession(dbManager, reviewSession(
+        'assistant-only',
+        'assistantonlyreviewmarker',
+        `${promptWrapper(ephemeralPaths[1])}\\nassistantonlyreviewmarker`,
+      ));
+      indexSession(dbManager, reviewSession(
+        'bare-marker',
+        'code mentions pi-hermes-prompt-bare-123/prompt.md without a file wrapper; baremarkerreviewtoken',
+        'reply baremarkerreviewtoken',
+      ));
+      indexSession(dbManager, reviewSession('normal-snapshot', 'ordinary snapshot text'));
+
+      const prune = await loadEphemeralReviewPruner();
+      assert.strictEqual(countFtsMatches(ephemeralToken), 6);
+      assert.strictEqual(prune(dbManager), 3);
+      assert.strictEqual(prune(dbManager), 0);
+      assert.strictEqual(countFtsMatches(ephemeralToken), 0);
+      assert.strictEqual(countFtsMatches('filebackedreviewmarker'), 2);
+      assert.strictEqual(countFtsMatches('assistantonlyreviewmarker'), 2);
+      assert.strictEqual(countFtsMatches('baremarkerreviewtoken'), 2);
+      assert.deepStrictEqual(dbManager.getDb().prepare('SELECT id FROM sessions ORDER BY id').all(), [
+        { id: 'assistant-only' },
+        { id: 'bare-marker' },
+        { id: 'file-backed' },
+        { id: 'normal-snapshot' },
+      ]);
+      assert.strictEqual(
+        dbManager.getDb().prepare('SELECT path FROM session_files WHERE session_id = ?').get('file-backed') !== undefined,
+        true,
+      );
+      assert.strictEqual(fs.existsSync(fileBackedPath), true, 'cleanup must not modify persisted JSONL files');
+    });
+
+    it('deletes a large candidate set without bind limits', async () => {
+      const prune = await loadEphemeralReviewPruner();
+      const wrapper = promptWrapper('/tmp/pi-hermes-prompt-batch-123/prompt.md');
+      for (let index = 0; index < 501; index++) {
+        indexSession(dbManager, reviewSession(
+          `batch-${index}`,
+          `${wrapper}\\nbatchreviewmarker`,
+          'reply batchreviewmarker',
+        ));
+      }
+
+      assert.strictEqual(prune(dbManager), 501);
+      assert.strictEqual(dbManager.getStats().sessions, 0);
+      assert.strictEqual(dbManager.getStats().messages, 0);
+      assert.strictEqual(countFtsMatches('batchreviewmarker'), 0);
+    });
+
+    it('rolls back dependent-message deletion when session deletion fails, with or without transaction helper', async () => {
+      const prune = await loadEphemeralReviewPruner();
+      indexSession(dbManager, reviewSession(
+        'rollback-first',
+        `${promptWrapper('/tmp/pi-hermes-prompt-rollback-a/prompt.md')}\\nrollbackreviewmarker`,
+        'reply rollbackreviewmarker',
+      ));
+      indexSession(dbManager, reviewSession(
+        'rollback-second',
+        `${promptWrapper('/tmp/pi-hermes-prompt-rollback-b/prompt.md')}\\nrollbackreviewmarker`,
+        'reply rollbackreviewmarker',
+      ));
+      const db = dbManager.getDb();
+      db.exec(`
+        CREATE TRIGGER fail_review_session_delete
+        BEFORE DELETE ON sessions
+        WHEN OLD.id LIKE 'rollback-%'
+        BEGIN SELECT RAISE(ABORT, 'injected review prune failure'); END;
+      `);
+
+      assert.throws(() => prune(dbManager), /injected review prune failure/);
+      // SAFETY: this adapter hides only the optional transaction helper while forwarding SQL to the real temporary test DB.
+      const dbWithoutTransactionHelper = {
+        getDb: () => ({ prepare: db.prepare.bind(db), exec: db.exec.bind(db) }),
+        withCorruptionRecovery: <T>(operation: () => T): T => operation(),
+      } as unknown as DatabaseManager;
+      assert.throws(() => prune(dbWithoutTransactionHelper), /injected review prune failure/);
+      assert.strictEqual(dbManager.getStats().sessions, 2);
+      assert.strictEqual(dbManager.getStats().messages, 4);
+      assert.strictEqual(countFtsMatches('rollbackreviewmarker'), 4);
+    });
+  });
+
   describe('indexSession', () => {
     it('should index a session and its messages', () => {
       const session = createTestSession();
@@ -456,6 +590,51 @@ describe('session-indexer', () => {
       assert.strictEqual(result.messagesIndexed, 1);
       const indexed = dbManager.getDb().prepare('SELECT id, cwd FROM sessions WHERE id = ?').get('file-session-1') as { id: string; cwd: string };
       assert.strictEqual(indexed.cwd, '/work/file-project');
+    });
+
+    it('does not open the database when a supported session-file getter has no file', () => {
+      let databaseCalls = 0;
+      const unavailableDbManager = {
+        withCorruptionRecovery: <T>(operation: () => T): T => operation(),
+        getDb: () => {
+          databaseCalls++;
+          throw new Error('Database must not open without a persisted session file');
+        },
+      } as unknown as DatabaseManager;
+
+      for (const sessionFile of [undefined, '']) {
+        const snapshot = {
+          ...createSessionManagerSnapshot(),
+          getSessionFile: () => sessionFile,
+        };
+        assert.strictEqual(indexLiveSession(unavailableDbManager, snapshot), null);
+      }
+
+      assert.strictEqual(databaseCalls, 0);
+    });
+
+    it('keeps snapshot fallback for legacy managers and unreadable nonempty paths', () => {
+      const entries = (id: string) => [{
+        type: 'message',
+        id: `${id}-entry`,
+        timestamp: '2026-05-03T00:01:00Z',
+        message: { role: 'user', content: `snapshot ${id}` },
+      }];
+      const snapshot = (id: string, messages: unknown[]) => ({
+        getHeader: () => ({ id, timestamp: '2026-05-03T00:00:00Z', cwd: `/work/${id}` }),
+        getEntries: () => messages,
+      });
+
+      const legacyResult = indexLiveSession(dbManager, snapshot('legacy-snapshot', entries('legacy-snapshot')));
+      const unreadablePathResult = indexLiveSession(dbManager, {
+        ...snapshot('unreadable-session-file', entries('unreadable-session-file')),
+        getSessionFile: () => path.join(tmpDir, 'not-yet-written.jsonl'),
+      });
+
+      assert.strictEqual(legacyResult?.sessionId, 'legacy-snapshot');
+      assert.strictEqual(unreadablePathResult?.sessionId, 'unreadable-session-file');
+      assert.strictEqual(dbManager.getStats().sessions, 2);
+      assert.strictEqual(dbManager.getStats().messages, 2);
     });
 
     it('indexCurrentSession indexes missing live messages idempotently', () => {

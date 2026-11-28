@@ -28,7 +28,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager } from "./store/db.js";
-import { indexSession, upsertSessionFileMetadata } from "./store/session-indexer.js";
+import { indexSession, pruneEphemeralReviewSessions, upsertSessionFileMetadata } from "./store/session-indexer.js";
 import { scheduleSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-backfill.js";
 import {
   closeLiveSessionIndex,
@@ -215,19 +215,26 @@ export default function (pi: ExtensionAPI) {
     if (projectStore) await projectStore.loadFromDisk();
     if (standingStore) await standingStore.load();
 
-    if (persistenceInitialized) scheduleSessionBackfill(dbManager, sessionsDir, {
-      sessionIndexExclude: config.sessionIndexExclude ?? [],
-      notify: (message, level) => {
-        const ui = (ctx as { ui?: { notify?: (message: string, level?: string) => void } }).ui;
-        if (ui?.notify) {
-          ui.notify(message, level);
-        } else if (level === "error" || level === "warning") {
-          console.warn(message);
-        } else {
-          console.info(message);
-        }
-      },
-    });
+    if (persistenceInitialized) {
+      try {
+        pruneEphemeralReviewSessions(dbManager);
+      } catch (error) {
+        console.warn(`⚠️ ephemeral review-session cleanup failed; continuing backfill: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      scheduleSessionBackfill(dbManager, sessionsDir, {
+        sessionIndexExclude: config.sessionIndexExclude ?? [],
+        notify: (message, level) => {
+          const ui = (ctx as { ui?: { notify?: (message: string, level?: string) => void } }).ui;
+          if (ui?.notify) {
+            ui.notify(message, level);
+          } else if (level === "error" || level === "warning") {
+            console.warn(message);
+          } else {
+            console.info(message);
+          }
+        },
+      });
+    }
   });
 
   if (config.skillsEnabled !== false) {
@@ -448,7 +455,9 @@ export default function (pi: ExtensionAPI) {
 
   // ── 10. Live session indexing ──
   pi.on("message_end", async (_event, ctx) => {
+    const hasSessionFileGetter = typeof ctx.sessionManager.getSessionFile === "function";
     const sessionFile = ctx.sessionManager.getSessionFile?.();
+    if (hasSessionFileGetter && !sessionFile) return;
     if (sessionFile && isExcludedSessionPath(sessionsDir, sessionFile, config.sessionIndexExclude ?? [])) return;
     scheduleLiveSessionIndex(dbManager, ctx.sessionManager, {
       state: liveSessionIndexState,

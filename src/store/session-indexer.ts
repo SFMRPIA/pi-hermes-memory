@@ -6,6 +6,8 @@ import { parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
+const EPHEMERAL_REVIEW_PROMPT_LIKE = '<file name="%pi-hermes-prompt-%prompt.md">%';
+
 /**
  * Index result for a single session.
  */
@@ -224,11 +226,18 @@ export function indexCurrentSession(dbManager: DatabaseManager, sessionManager: 
 }
 
 export function indexLiveSession(dbManager: DatabaseManager, sessionManager: SessionManagerSnapshot): IndexResult | null {
-  return dbManager.withCorruptionRecovery(() => indexLiveSessionOnce(dbManager, sessionManager));
+  const hasSessionFileGetter = typeof sessionManager.getSessionFile === 'function';
+  const sessionFile = sessionManager.getSessionFile?.();
+  if (hasSessionFileGetter && !sessionFile) return null;
+
+  return dbManager.withCorruptionRecovery(() => indexLiveSessionOnce(dbManager, sessionManager, sessionFile));
 }
 
-function indexLiveSessionOnce(dbManager: DatabaseManager, sessionManager: SessionManagerSnapshot): IndexResult | null {
-  const sessionFile = sessionManager.getSessionFile?.();
+function indexLiveSessionOnce(
+  dbManager: DatabaseManager,
+  sessionManager: SessionManagerSnapshot,
+  sessionFile?: string,
+): IndexResult | null {
   if (sessionFile && fs.existsSync(sessionFile)) {
     const session = parseSessionFile(sessionFile);
     if (session) {
@@ -239,6 +248,66 @@ function indexLiveSessionOnce(dbManager: DatabaseManager, sessionManager: Sessio
   }
 
   return indexCurrentSession(dbManager, sessionManager);
+}
+
+export function pruneEphemeralReviewSessions(dbManager: DatabaseManager): number {
+  return dbManager.withCorruptionRecovery(() => {
+    const db = dbManager.getDb();
+    const candidateExists = db.prepare(`
+      SELECT 1
+      FROM sessions AS s
+      JOIN messages AS m ON m.session_id = s.id
+      WHERE m.role = 'user'
+        AND m.content LIKE ?
+        AND NOT EXISTS (
+          SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id
+        )
+      LIMIT 1
+    `).get(EPHEMERAL_REVIEW_PROMPT_LIKE);
+    if (!candidateExists) return 0;
+
+    const prune = (): number => {
+      db.exec('CREATE TEMP TABLE IF NOT EXISTS ephemeral_review_session_candidates (id TEXT PRIMARY KEY) WITHOUT ROWID');
+      db.prepare('DELETE FROM temp.ephemeral_review_session_candidates').run();
+      db.prepare(`
+        INSERT INTO temp.ephemeral_review_session_candidates (id)
+        SELECT DISTINCT s.id
+        FROM sessions AS s
+        JOIN messages AS m ON m.session_id = s.id
+        WHERE m.role = 'user'
+          AND m.content LIKE ?
+          AND NOT EXISTS (
+            SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id
+          )
+      `).run(EPHEMERAL_REVIEW_PROMPT_LIKE);
+      db.prepare(`
+        DELETE FROM messages
+        WHERE session_id IN (SELECT id FROM temp.ephemeral_review_session_candidates)
+      `).run();
+      const result = db.prepare(`
+        DELETE FROM sessions
+        WHERE id IN (SELECT id FROM temp.ephemeral_review_session_candidates)
+      `).run() as { changes: number };
+      db.prepare('DELETE FROM temp.ephemeral_review_session_candidates').run();
+      return result.changes;
+    };
+
+    if (typeof db.transaction === 'function') return db.transaction(prune)();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const sessionsDeleted = prune();
+      db.exec('COMMIT');
+      return sessionsDeleted;
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'Ephemeral review-session cleanup and rollback both failed');
+      }
+      throw error;
+    }
+  });
 }
 
 function getSessionFileMetadata(filePath: string): SessionFileMetadata {
