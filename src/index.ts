@@ -28,7 +28,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { MemoryStore } from "./store/memory-store.js";
 import { SkillStore } from "./store/skill-store.js";
 import { DatabaseManager } from "./store/db.js";
-import { indexSession, pruneEphemeralReviewSessions, upsertSessionFileMetadata } from "./store/session-indexer.js";
+import { indexSession, pruneEphemeralReviewSessions, pruneOldSessions, retentionCutoffMs, upsertSessionFileMetadata } from "./store/session-indexer.js";
 import { scheduleSessionBackfill, waitForSessionBackfill, SESSION_BACKFILL_SHUTDOWN_TIMEOUT_MS } from "./handlers/session-backfill.js";
 import {
   closeLiveSessionIndex,
@@ -216,13 +216,20 @@ export default function (pi: ExtensionAPI) {
     if (standingStore) await standingStore.load();
 
     if (persistenceInitialized) {
+      const cutoffMs = retentionCutoffMs(config.sessionRetentionDays);
       try {
         pruneEphemeralReviewSessions(dbManager);
       } catch (error) {
         console.warn(`⚠️ ephemeral review-session cleanup failed; continuing backfill: ${error instanceof Error ? error.message : String(error)}`);
       }
+      try {
+        pruneOldSessions(dbManager, cutoffMs);
+      } catch (error) {
+        console.warn(`⚠️ session retention cleanup failed; continuing backfill: ${error instanceof Error ? error.message : String(error)}`);
+      }
       scheduleSessionBackfill(dbManager, sessionsDir, {
         sessionIndexExclude: config.sessionIndexExclude ?? [],
+        retentionCutoffMs: cutoffMs,
         notify: (message, level) => {
           const ui = (ctx as { ui?: { notify?: (message: string, level?: string) => void } }).ui;
           if (ui?.notify) {
@@ -471,6 +478,7 @@ export default function (pi: ExtensionAPI) {
   registerIndexSessionsCommand(pi, {
     sessionsDir,
     excludeDirs: config.sessionIndexExclude ?? [],
+    sessionRetentionDays: config.sessionRetentionDays,
   });
 
   // ── 12. Auto-index session on shutdown ──

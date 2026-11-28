@@ -61,6 +61,21 @@ describe('session-indexer', () => {
     return prune;
   }
 
+  type SessionRetentionApi = {
+    retentionCutoffMs: (days: number | undefined, nowMs?: number) => number;
+    pruneOldSessions: (manager: DatabaseManager, cutoffMs: number) => {
+      sessionsRemoved: number;
+      messagesRemoved: number;
+    };
+  };
+
+  async function loadSessionRetentionApi(): Promise<SessionRetentionApi> {
+    const indexer = await import('../../src/store/session-indexer.js');
+    assert.equal(typeof indexer.retentionCutoffMs, 'function', 'session indexer should export retentionCutoffMs');
+    assert.equal(typeof indexer.pruneOldSessions, 'function', 'session indexer should export pruneOldSessions');
+    return indexer as unknown as SessionRetentionApi;
+  }
+
   describe('pruneEphemeralReviewSessions', () => {
     const countFtsMatches = (token: string) => (
       dbManager.getDb()
@@ -183,6 +198,133 @@ describe('session-indexer', () => {
       assert.strictEqual(dbManager.getStats().sessions, 2);
       assert.strictEqual(dbManager.getStats().messages, 4);
       assert.strictEqual(countFtsMatches('rollbackreviewmarker'), 4);
+    });
+  });
+
+  describe('session retention', () => {
+    it('turns invalid cutoffs off without opening the database', async () => {
+      const { retentionCutoffMs, pruneOldSessions } = await loadSessionRetentionApi();
+      const nowMs = 10 * 86_400_000;
+      assert.strictEqual(retentionCutoffMs(2, nowMs), 8 * 86_400_000);
+      for (const days of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.strictEqual(retentionCutoffMs(days, nowMs), 0);
+      }
+      assert.strictEqual(retentionCutoffMs(1, 1), 0, 'nonpositive epochs are disabled');
+      assert.strictEqual(retentionCutoffMs(1, Number.NaN), 0);
+      assert.strictEqual(retentionCutoffMs(Number.MAX_VALUE, nowMs), 0);
+
+      let databaseCalls = 0;
+      const unavailableDb = {
+        getDb: () => { databaseCalls++; throw new Error('should not open database'); },
+        withCorruptionRecovery: <T>(operation: () => T): T => operation(),
+      } as unknown as DatabaseManager;
+      for (const cutoffMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.deepStrictEqual(pruneOldSessions(unavailableDb, cutoffMs), { sessionsRemoved: 0, messagesRemoved: 0 });
+      }
+      assert.strictEqual(databaseCalls, 0);
+    });
+
+    it('prunes only wholly stale sessions and keeps source files, memory, and FTS consistent', async () => {
+      const { pruneOldSessions } = await loadSessionRetentionApi();
+      const cutoffMs = Date.parse('2026-05-03T00:00:00.000Z');
+      const db = dbManager.getDb();
+      const addSession = (id: string, startedAt: string, token: string): void => {
+        indexSession(dbManager, createTestSession({
+          id,
+          startedAt,
+          messages: [
+            { id: `${id}-user`, role: 'user', content: token, timestamp: '2026-05-03T00:01:00Z' },
+            { id: `${id}-assistant`, role: 'assistant', content: `reply ${token}`, timestamp: '2026-05-03T00:02:00Z' },
+          ],
+        }));
+      };
+      const addFile = (id: string, name: string, mtimeMs: number): string => {
+        const filePath = path.join(tmpDir, 'source-sessions', `${name}.jsonl`);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, `source ${name}`);
+        db.prepare(`
+          INSERT INTO session_files (path, session_id, size, mtime_ms, indexed_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(filePath, id, 1, mtimeMs, '2026-05-03T00:00:00.000Z');
+        return filePath;
+      };
+      const filelessTimestamp = new Date(cutoffMs - 1).toISOString();
+      addSession('stale-file', filelessTimestamp, 'staleretentionmarker');
+      addSession('recent-file', filelessTimestamp, 'recentretentionmarker');
+      addSession('equal-file', filelessTimestamp, 'equalretentionmarker');
+      addSession('mixed-file', filelessTimestamp, 'mixedretentionmarker');
+      addSession('stale-fileless', filelessTimestamp, 'filelessretentionmarker');
+      addSession('recent-fileless', new Date(cutoffMs + 1).toISOString(), 'recentfilelessmarker');
+      addSession('invalid-fileless', 'not-a-date', 'invalidfilelessmarker');
+      addSession('empty-fileless', '', 'emptyfilelessmarker');
+
+      const staleSourcePath = addFile('stale-file', 'stale', cutoffMs - 1);
+      addFile('recent-file', 'recent', cutoffMs + 1);
+      addFile('equal-file', 'equal', cutoffMs);
+      addFile('mixed-file', 'mixed-old', cutoffMs - 1);
+      addFile('mixed-file', 'mixed-new', cutoffMs + 1);
+      db.prepare(`
+        INSERT INTO memories (target, content, created, last_referenced)
+        VALUES ('memory', 'retentionmemorykeep', '2026-05-03', '2026-05-03')
+      `).run();
+
+      const countFtsMatches = (token: string): number => (
+        db.prepare('SELECT COUNT(*) AS count FROM message_fts WHERE message_fts MATCH ?').get(token) as { count: number }
+      ).count;
+      assert.strictEqual(countFtsMatches('staleretentionmarker'), 2);
+      assert.deepStrictEqual(pruneOldSessions(dbManager, cutoffMs), { sessionsRemoved: 2, messagesRemoved: 4 });
+      assert.deepStrictEqual(db.prepare('SELECT id FROM sessions ORDER BY id').all(), [
+        { id: 'empty-fileless' },
+        { id: 'equal-file' },
+        { id: 'invalid-fileless' },
+        { id: 'mixed-file' },
+        { id: 'recent-file' },
+        { id: 'recent-fileless' },
+      ]);
+      assert.strictEqual((db.prepare('SELECT COUNT(*) AS count FROM session_files').get() as { count: number }).count, 4);
+      assert.strictEqual((db.prepare('SELECT COUNT(*) AS count FROM memories').get() as { count: number }).count, 1);
+      assert.strictEqual(countFtsMatches('staleretentionmarker'), 0);
+      assert.strictEqual(countFtsMatches('recentretentionmarker'), 2);
+      assert.strictEqual(countFtsMatches('mixedretentionmarker'), 2);
+      assert.strictEqual(fs.existsSync(staleSourcePath), true, 'retention must never unlink source JSONL');
+      assert.deepStrictEqual(pruneOldSessions(dbManager, cutoffMs), { sessionsRemoved: 0, messagesRemoved: 0 });
+    });
+
+    it('rolls back message and FTS deletion when pruning fails', async () => {
+      const { pruneOldSessions } = await loadSessionRetentionApi();
+      const cutoffMs = Date.parse('2026-05-03T00:00:00.000Z');
+      indexSession(dbManager, createTestSession({
+        id: 'retention-rollback',
+        startedAt: new Date(cutoffMs - 1).toISOString(),
+        messages: [
+          { id: 'retention-rollback-user', role: 'user', content: 'retentionrollbackmarker', timestamp: '2026-05-03T00:01:00Z' },
+          { id: 'retention-rollback-assistant', role: 'assistant', content: 'reply retentionrollbackmarker', timestamp: '2026-05-03T00:02:00Z' },
+        ],
+      }));
+      const db = dbManager.getDb();
+      db.exec(`
+        CREATE TRIGGER fail_retention_message_delete
+        BEFORE DELETE ON messages
+        WHEN OLD.session_id = 'retention-rollback'
+        BEGIN SELECT RAISE(ABORT, 'injected retention prune failure'); END;
+      `);
+
+      const assertRolledBack = (manager: DatabaseManager): void => {
+        assert.throws(() => pruneOldSessions(manager, cutoffMs), /injected retention prune failure/);
+        assert.strictEqual(db.prepare('SELECT 1 FROM sessions WHERE id = ?').get('retention-rollback') !== undefined, true);
+        assert.strictEqual(db.prepare('SELECT COUNT(*) AS count FROM messages WHERE session_id = ?').get('retention-rollback')?.count, 2);
+        assert.strictEqual(
+          (db.prepare('SELECT COUNT(*) AS count FROM message_fts WHERE message_fts MATCH ?').get('retentionrollbackmarker') as { count: number }).count,
+          2,
+        );
+      };
+      assertRolledBack(dbManager);
+      // SAFETY: only the optional transaction helper is hidden; SQL still targets the isolated temporary test DB.
+      const dbWithoutTransaction = {
+        getDb: () => ({ prepare: db.prepare.bind(db), exec: db.exec.bind(db) }),
+        withCorruptionRecovery: <T>(operation: () => T): T => operation(),
+      } as unknown as DatabaseManager;
+      assertRolledBack(dbWithoutTransaction);
     });
   });
 
@@ -374,6 +516,64 @@ describe('session-indexer', () => {
       assert.strictEqual(dbManager.getStats().sessions, 1);
       assert.strictEqual(countSessionFiles(sessionsDir, ['temp-*']), 1);
     });
+
+    it('skips files older than the retention cutoff before probing and keeps equality eligible', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const cutoffMs = Date.now() - 60_000;
+      const expiredArtifact = path.join(sessionsDir, 'project-a', 'expired-artifact.jsonl');
+      const cutoffSession = path.join(sessionsDir, 'project-a', 'at-cutoff.jsonl');
+      fs.mkdirSync(path.dirname(expiredArtifact), { recursive: true });
+      fs.writeFileSync(expiredArtifact, `${JSON.stringify({ type: 'message', id: 'expired-artifact' })}\n`);
+      fs.writeFileSync(cutoffSession, JSON.stringify({
+        type: 'session', id: 'at-cutoff', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/at-cutoff',
+      }));
+      fs.utimesSync(expiredArtifact, new Date(cutoffMs - 1), new Date(cutoffMs - 1));
+      fs.utimesSync(cutoffSession, new Date(cutoffMs), new Date(cutoffMs));
+
+      const result = indexAllSessions(dbManager, sessionsDir, undefined, [], cutoffMs);
+
+      assert.strictEqual(result.sessionsIndexed, 1);
+      assert.strictEqual((result as { expiredSkipped?: number }).expiredSkipped, 1);
+      assert.strictEqual(result.nonSessionSkipped, undefined, 'expired files are classified before the session-header probe');
+      assert.deepStrictEqual(dbManager.getDb().prepare('SELECT id FROM sessions').all(), [{ id: 'at-cutoff' }]);
+      assert.strictEqual(fs.existsSync(expiredArtifact), true);
+    });
+
+    it('continues after a per-file stat failure without partially indexing that file', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const cutoffMs = Date.now() - 60_000;
+      const failedPath = path.join(sessionsDir, 'project-a', 'stat-failure.jsonl');
+      const goodPath = path.join(sessionsDir, 'project-a', 'good.jsonl');
+      fs.mkdirSync(path.dirname(failedPath), { recursive: true });
+      fs.writeFileSync(failedPath, JSON.stringify({
+        type: 'session', id: 'stat-failure', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/stat-failure',
+      }));
+      fs.writeFileSync(goodPath, JSON.stringify({
+        type: 'session', id: 'good-after-stat-failure', timestamp: '2026-05-03T00:00:00Z', cwd: '/work/good',
+      }));
+
+      const originalStatSync = fs.statSync;
+      let injected = false;
+      let result!: ReturnType<typeof indexAllSessions>;
+      const statWithFailure = ((...args: Parameters<typeof fs.statSync>) => {
+        if (String(args[0]) === failedPath) {
+          injected = true;
+          throw new Error('injected stat failure');
+        }
+        return Reflect.apply(originalStatSync, fs, args);
+      }) as typeof fs.statSync;
+      try {
+        Object.defineProperty(fs, 'statSync', { configurable: true, writable: true, value: statWithFailure });
+        result = indexAllSessions(dbManager, sessionsDir, undefined, [], cutoffMs);
+      } finally {
+        Object.defineProperty(fs, 'statSync', { configurable: true, writable: true, value: originalStatSync });
+      }
+
+      assert.strictEqual(injected, true);
+      assert.strictEqual(result.errors.length, 1);
+      assert.match(result.errors[0], /injected stat failure/);
+      assert.deepStrictEqual(dbManager.getDb().prepare('SELECT id FROM sessions').all(), [{ id: 'good-after-stat-failure' }]);
+    });
   });
 
   describe('indexChangedSessions', () => {
@@ -473,29 +673,66 @@ describe('session-indexer', () => {
       assert.deepStrictEqual(indexed.map((r) => r.id), ['newer']);
     });
 
-    it('skips newer foreign JSONL artifacts before applying the startup cap', () => {
+    it('skips expired candidates before probing or applying the startup cap', () => {
       const sessionsDir = path.join(tmpDir, 'sessions');
-      const olderSession = path.join(sessionsDir, 'project-a', 'older.jsonl');
-      const newerArtifact = path.join(sessionsDir, 'project-a', 'helper.jsonl');
-      writeJsonlSession(olderSession, 'older');
-      const past = new Date(Date.now() - 120_000);
-      fs.utimesSync(olderSession, past, past);
-      fs.writeFileSync(newerArtifact, JSON.stringify({ type: 'message', id: 'helper' }));
+      const cutoffMs = Date.now() - 60_000;
+      const expiredSession = path.join(sessionsDir, 'project-a', 'expired.jsonl');
+      const expiredArtifact = path.join(sessionsDir, 'project-a', 'expired-helper.jsonl');
+      const cutoffSession = path.join(sessionsDir, 'project-a', 'at-cutoff.jsonl');
+      const recentArtifact = path.join(sessionsDir, 'project-a', 'recent-helper.jsonl');
+      writeJsonlSession(expiredSession, 'expired');
+      writeJsonlSession(cutoffSession, 'at-cutoff');
+      fs.writeFileSync(expiredArtifact, `${JSON.stringify({ type: 'message', id: 'expired-helper' })}\n`);
+      fs.writeFileSync(recentArtifact, `${JSON.stringify({ type: 'message', id: 'recent-helper' })}\n`);
+      fs.utimesSync(expiredSession, new Date(cutoffMs - 1), new Date(cutoffMs - 1));
+      fs.utimesSync(expiredArtifact, new Date(cutoffMs - 1), new Date(cutoffMs - 1));
+      fs.utimesSync(cutoffSession, new Date(cutoffMs), new Date(cutoffMs));
+      fs.utimesSync(recentArtifact, new Date(cutoffMs + 1), new Date(cutoffMs + 1));
 
-      const result = indexChangedSessions(dbManager, sessionsDir, { maxFilesToIndex: 1 });
+      const result = indexChangedSessions(dbManager, sessionsDir, {
+        maxFilesToIndex: 1,
+        retentionCutoffMs: cutoffMs,
+      });
 
       assert.strictEqual(result.sessionsProcessed, 1);
       assert.strictEqual(result.sessionsIndexed, 1);
-      assert.strictEqual((result as { nonSessionSkipped?: number }).nonSessionSkipped, 1);
-      assert.notStrictEqual(result.reachedLimit, true, 'one eligible file at the cap is not an over-limit result');
+      assert.strictEqual((result as { expiredSkipped?: number }).expiredSkipped, 2);
+      assert.strictEqual(result.nonSessionSkipped, 1, 'only the recent artifact reaches the header probe');
+      assert.notStrictEqual(result.reachedLimit, true, 'expired sessions do not consume the incremental cap');
       assert.strictEqual(result.errors.length, 0);
+      assert.deepStrictEqual(dbManager.getDb().prepare('SELECT id FROM sessions').all(), [{ id: 'at-cutoff' }]);
+    });
+
+    it('continues after a per-file read failure during retained backfill', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const cutoffMs = Date.now() - 60_000;
+      const failedPath = path.join(sessionsDir, 'project-a', 'read-failure.jsonl');
+      const goodPath = path.join(sessionsDir, 'project-a', 'good-after-read-failure.jsonl');
+      writeJsonlSession(failedPath, 'read-failure');
+      writeJsonlSession(goodPath, 'good-after-read-failure');
+
+      const originalReadFileSync = fs.readFileSync;
+      let injected = false;
+      let result!: ReturnType<typeof indexChangedSessions>;
+      try {
+        fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+          if (String(args[0]) === failedPath) {
+            injected = true;
+            throw new Error('injected read failure');
+          }
+          return Reflect.apply(originalReadFileSync, fs, args);
+        }) as typeof fs.readFileSync;
+        result = indexChangedSessions(dbManager, sessionsDir, { retentionCutoffMs: cutoffMs });
+      } finally {
+        fs.readFileSync = originalReadFileSync;
+      }
+
+      assert.strictEqual(injected, true);
+      assert.strictEqual(result.errors.length, 1);
+      assert.match(result.errors[0], /injected read failure/);
       assert.deepStrictEqual(
         dbManager.getDb().prepare('SELECT id FROM sessions').all(),
-        [{ id: 'older' }],
-      );
-      assert.strictEqual(
-        dbManager.getDb().prepare('SELECT path FROM session_files WHERE path = ?').get(newerArtifact),
-        undefined,
+        [{ id: 'good-after-read-failure' }],
       );
     });
   });
@@ -724,6 +961,29 @@ describe('session-indexer', () => {
       touchBackfillTimestamp(dbManager, new Date('2026-05-03T00:30:00Z'));
 
       assert.strictEqual(needsBackfill(dbManager, sessionsDir, now, ['excluded']), false);
+    });
+
+    it('does not preflight an expired-only or empty directory when the interval is stale', () => {
+      const sessionsDir = path.join(tmpDir, 'sessions');
+      const nowMs = Date.now();
+      const cutoffMs = nowMs - 86_400_000;
+      const now = new Date(nowMs);
+      const expiredArtifact = path.join(sessionsDir, 'project-a', 'expired.jsonl');
+      fs.mkdirSync(path.dirname(expiredArtifact), { recursive: true });
+      fs.writeFileSync(expiredArtifact, `${JSON.stringify({ type: 'message', id: 'expired-artifact' })}\n`);
+      fs.utimesSync(expiredArtifact, new Date(cutoffMs - 1), new Date(cutoffMs - 1));
+      touchBackfillTimestamp(dbManager, new Date(nowMs - 2 * 86_400_000));
+
+      assert.strictEqual(needsBackfill(dbManager, sessionsDir, now, [], cutoffMs), false);
+      fs.rmSync(expiredArtifact);
+      assert.strictEqual(needsBackfill(dbManager, sessionsDir, now, [], cutoffMs), false);
+
+      const cutoffSession = path.join(sessionsDir, 'project-a', 'at-cutoff.jsonl');
+      fs.writeFileSync(cutoffSession, JSON.stringify({
+        type: 'session', id: 'at-cutoff', timestamp: now.toISOString(), cwd: '/work/at-cutoff',
+      }));
+      fs.utimesSync(cutoffSession, new Date(cutoffMs), new Date(cutoffMs));
+      assert.strictEqual(needsBackfill(dbManager, sessionsDir, now, [], cutoffMs), true);
     });
 
     it('needsBackfill is true when session file count exceeds indexed sessions', () => {

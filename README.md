@@ -321,6 +321,8 @@ Session history is indexed automatically during the active session and on sessio
 /memory-index-sessions
 ```
 
+Session retention is off by default. Set `sessionRetentionDays` to a positive number of days to prune old derived SQLite session, message, and file-metadata rows during startup. Source JSONL files are never deleted. Sessions with file metadata are pruned only when every associated file is strictly older than the cutoff; fileless sessions use a valid `started_at` timestamp. Historical startup, incremental, and manual scans skip strictly expired files before header probing and caps; files exactly at the cutoff remain eligible. Active and final indexing of the current persisted session is unchanged.
+
 For users who prefer source anchors over snippets, `sessionSearch.variant` can be set to `anchors`. In that opt-in mode, the same `session_search` tool reads session JSONL files directly and accepts a Markdown request with fields such as `from`, `to`, `cwd`, and `limit`, plus `all`, `any`, and `exclude` lists. It returns plain text with `count`, an optional `message`, and compact `path:startLine-endLine` style anchors with short reasons instead of summaries or previews.
 
 ### Extended Memory Store
@@ -471,6 +473,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
   "projectsMemoryDir": "projects-memory",
   "sessionSearch": { "variant": "legacy" },
   "sessionIndexExclude": [],
+  "sessionRetentionDays": 0,
   "quickCheckOnOpen": true,
   "llmModelOverride": "openrouter/deepseek/deepseek-v4-flash",
   "llmThinkingOverride": "off",
@@ -508,6 +511,7 @@ Create `~/.pi/agent/hermes-memory-config.json`:
 | `projectsMemoryDir` | `projects-memory` | Subdirectory under `~/.pi/agent/` for project-scoped memory |
 | `sessionSearch` | `{ "variant": "legacy" }` | Session search implementation: `legacy` keeps the existing SQLite/FTS snippet search; `anchors` uses the opt-in Markdown request surface and returns compact JSONL line-range anchors from `~/.pi/agent/sessions/` |
 | `sessionIndexExclude` | `[]` | Case-sensitive exact first-level session project directory names or `*` wildcards to skip during manual, startup, live, and shutdown indexing. The root is `~/.pi/agent/sessions/` by default or `PI_CODING_AGENT_SESSION_DIR` when set. Root-level JSONL files are unaffected, and existing SQLite rows are not deleted when exclusions change. Blank values, path separators, and `..` are rejected with a warning |
+| `sessionRetentionDays` | `0` | Positive day count (fractional values allowed) for startup pruning of old derived SQLite session/message/file-metadata rows and for historical scans. `0` disables retention; source JSONL files and active/final current-session indexing are unaffected |
 | `quickCheckOnOpen` | `true` | Run a full SQLite integrity check asynchronously after opening the database; set to `false` to skip the startup scan (operation-time recovery remains enabled) |
 | `llmModelOverride` | unset | Optional model override for background review (direct and subprocess), correction save, session flush, and consolidation |
 | `llmThinkingOverride` | unset | Optional thinking override for those LLM calls; valid values are `off`, `minimal`, `low`, `medium`, `high`, and `xhigh`. If `llmModelOverride` is set and this is omitted, review/child calls default to `off` |

@@ -32,6 +32,7 @@ export interface ScheduleSessionBackfillOptions {
   indexSessionsFn?: typeof indexChangedSessions;
   maxFilesToIndex?: number;
   sessionIndexExclude?: readonly string[];
+  retentionCutoffMs?: number;
   touchBackfillTimestampFn?: typeof touchBackfillTimestamp;
 }
 
@@ -79,7 +80,7 @@ export function scheduleSessionBackfill(
   }
 
   try {
-    if (!needsBackfillFn(dbManager, sessionsDir, new Date(), sessionIndexExclude)) {
+    if (!needsBackfillFn(dbManager, sessionsDir, new Date(), sessionIndexExclude, options.retentionCutoffMs)) {
       return false;
     }
   } catch (err) {
@@ -95,7 +96,11 @@ export function scheduleSessionBackfill(
   state.promise = new Promise<void>((resolve) => {
     setTimeoutFn(() => {
       try {
-        const result = indexSessionsFn(dbManager, sessionsDir, { maxFilesToIndex, excludeDirs: sessionIndexExclude });
+        const result = indexSessionsFn(dbManager, sessionsDir, {
+          maxFilesToIndex,
+          excludeDirs: sessionIndexExclude,
+          retentionCutoffMs: options.retentionCutoffMs,
+        });
         if (!result.reachedLimit) touchBackfillTimestampFn(dbManager);
         notifyBestEffort(options.notify, formatBackfillResult(result), result.errors.length > 0 || result.reachedLimit ? 'warning' : 'info');
       } catch (err) {

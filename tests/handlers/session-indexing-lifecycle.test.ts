@@ -47,6 +47,7 @@ test('excluded session paths are not live-indexed or indexed on shutdown', async
   const sessionFile = path.join(sessionsDir, 'excluded-project', 'session.jsonl');
   fs.writeFileSync(path.join(agentRoot, 'hermes-memory-config.json'), JSON.stringify({
     sessionIndexExclude: ['excluded-project'],
+    sessionRetentionDays: 1,
   }));
   writeSessionFile(sessionFile, 'excluded-session');
   const initialIncludedSessionFile = path.join(sessionsDir, 'included-project', 'initial.jsonl');
@@ -102,8 +103,40 @@ test('excluded session paths are not live-indexed or indexed on shutdown', async
     assert.strictEqual(databaseOpens, 0, 'startup maintenance must not access SQLite before persistence initializes');
     assert.ok(!initializationWarnings.some((message) => message.includes('ephemeral review-session cleanup')));
 
-    await sessionStartHandler({}, ctx);
+    const staleSessionFile = path.join(sessionsDir, 'included-project', 'stale-retention.jsonl');
+    writeSessionFile(staleSessionFile, 'stale-retention-session');
+    const staleTime = new Date(Date.now() - 2 * 86_400_000);
+    fs.utimesSync(staleSessionFile, staleTime, staleTime);
+    const { indexSession, upsertSessionFileMetadata } = await import('../../src/store/session-indexer.js');
+    const { parseSessionFile } = await import('../../src/store/session-parser.js');
+    const retentionDbManager = new DatabaseManager(memoryDir);
     const originalSetTimeout = globalThis.setTimeout;
+    const staleRowsAtSchedule: { exists: boolean; stack: string }[] = [];
+    try {
+      const staleSession = parseSessionFile(staleSessionFile);
+      assert.ok(staleSession);
+      indexSession(retentionDbManager, staleSession);
+      upsertSessionFileMetadata(retentionDbManager, staleSessionFile, staleSession.id);
+
+      globalThis.setTimeout = ((...args: Parameters<typeof originalSetTimeout>) => {
+        const stack = new Error().stack ?? '';
+        if (args[1] === 0 && stack.includes('scheduleSessionBackfill')) {
+          staleRowsAtSchedule.push({
+            exists: Boolean(retentionDbManager.getDb()
+              .prepare('SELECT 1 FROM sessions WHERE id = ?').get('stale-retention-session')),
+            stack,
+          });
+        }
+        return Reflect.apply(originalSetTimeout, globalThis, args);
+      }) as typeof globalThis.setTimeout;
+      await sessionStartHandler({}, ctx);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      retentionDbManager.close();
+    }
+    assert.ok(staleRowsAtSchedule.length > 0, 'startup should schedule backfill');
+    assert.ok(staleRowsAtSchedule.every(({ exists }) => !exists), `retention pruning must finish before backfill scheduling: ${JSON.stringify(staleRowsAtSchedule)}`);
+    assert.ok(fs.existsSync(staleSessionFile), 'retention pruning must leave source JSONL files untouched');
     await new Promise((resolve) => originalSetTimeout(resolve, 100));
 
     const inspectionDbManager = new DatabaseManager(memoryDir);
@@ -113,6 +146,37 @@ test('excluded session paths are not live-indexed or indexed on shutdown', async
         'SELECT 1 FROM session_files WHERE path = ?',
       ).get(filePath));
       assert.ok(hasSessionFile(initialIncludedSessionFile), 'backfill should run after persistence initializes');
+
+      const retentionFailureFile = path.join(sessionsDir, 'included-project', 'retention-failure.jsonl');
+      const retentionBackfillFile = path.join(sessionsDir, 'included-project', 'retention-backfill.jsonl');
+      writeSessionFile(retentionFailureFile, 'retention-failure-session');
+      writeSessionFile(retentionBackfillFile, 'retention-backfill-session');
+      const retentionFailureTime = new Date(Date.now() - 2 * 86_400_000);
+      fs.utimesSync(retentionFailureFile, retentionFailureTime, retentionFailureTime);
+      const retentionFailureSession = parseSessionFile(retentionFailureFile);
+      assert.ok(retentionFailureSession);
+      indexSession(inspectionDbManager, retentionFailureSession);
+      upsertSessionFileMetadata(inspectionDbManager, retentionFailureFile, retentionFailureSession.id);
+      db.exec(`
+        CREATE TRIGGER fail_session_retention_delete
+        BEFORE DELETE ON sessions
+        WHEN OLD.id = 'retention-failure-session'
+        BEGIN
+          SELECT RAISE(ABORT, 'intentional retention failure');
+        END;
+      `);
+      const retentionWarnings: string[] = [];
+      console.warn = (...args: unknown[]) => retentionWarnings.push(args.map(String).join(' '));
+      try {
+        await sessionStartHandler({}, ctx);
+      } finally {
+        console.warn = originalWarn;
+      }
+      await new Promise((resolve) => originalSetTimeout(resolve, 100));
+      assert.ok(retentionWarnings.some((message) => message.includes('session retention cleanup')));
+      assert.ok(db.prepare('SELECT 1 FROM sessions WHERE id = ?').get('retention-failure-session'));
+      assert.ok(hasSessionFile(retentionBackfillFile), 'backfill must continue after retention cleanup failure');
+      db.exec('DROP TRIGGER fail_session_retention_delete');
 
       const insertEphemeralSession = (sessionId: string): void => {
         db.prepare('INSERT INTO sessions (id, project, cwd, started_at) VALUES (?, ?, ?, ?)')

@@ -5,8 +5,17 @@ import { parseSessionFile, getSessionFiles, isSessionFile, type ParsedSession } 
 
 export const LAST_SESSION_BACKFILL_KEY = 'last_session_backfill';
 export const SESSION_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const MS_PER_DAY = 86_400_000;
 
 const EPHEMERAL_REVIEW_PROMPT_LIKE = '<file name="%pi-hermes-prompt-%prompt.md">%';
+
+export function retentionCutoffMs(days: number | undefined, nowMs = Date.now()): number {
+  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0 || !Number.isFinite(nowMs) || nowMs <= 0) {
+    return 0;
+  }
+  const cutoffMs = nowMs - days * MS_PER_DAY;
+  return Number.isFinite(cutoffMs) && cutoffMs > 0 ? cutoffMs : 0;
+}
 
 /**
  * Index result for a single session.
@@ -28,6 +37,7 @@ export interface BulkIndexResult {
   errors: string[];
   reachedLimit?: boolean;
   nonSessionSkipped?: number;
+  expiredSkipped?: number;
 }
 
 interface SessionFileMetadata {
@@ -40,6 +50,7 @@ export interface IncrementalIndexOptions {
   projectDir?: string;
   maxFilesToIndex?: number;
   excludeDirs?: readonly string[];
+  retentionCutoffMs?: number;
 }
 
 export function truncateMessageContent(
@@ -310,6 +321,88 @@ export function pruneEphemeralReviewSessions(dbManager: DatabaseManager): number
   });
 }
 
+export function pruneOldSessions(
+  dbManager: DatabaseManager,
+  cutoffMs: number,
+): { sessionsRemoved: number; messagesRemoved: number } {
+  if (!Number.isFinite(cutoffMs) || cutoffMs <= 0) return { sessionsRemoved: 0, messagesRemoved: 0 };
+
+  return dbManager.withCorruptionRecovery(() => {
+    const db = dbManager.getDb();
+    const cutoffJulianDay = cutoffMs / MS_PER_DAY + 2_440_587.5;
+    const candidateExists = db.prepare(`
+      SELECT 1 FROM sessions AS s
+      WHERE (
+        (
+          EXISTS (SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM session_files AS sf
+            WHERE sf.session_id = s.id AND sf.mtime_ms >= ?
+          )
+        )
+        OR
+        (
+          NOT EXISTS (SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id)
+          AND julianday(s.started_at) IS NOT NULL
+          AND julianday(s.started_at) < ?
+        )
+      )
+      LIMIT 1
+    `).get(cutoffMs, cutoffJulianDay);
+    if (!candidateExists) return { sessionsRemoved: 0, messagesRemoved: 0 };
+
+    const prune = (): { sessionsRemoved: number; messagesRemoved: number } => {
+      db.exec('CREATE TEMP TABLE IF NOT EXISTS session_retention_candidates (id TEXT PRIMARY KEY) WITHOUT ROWID');
+      db.prepare('DELETE FROM temp.session_retention_candidates').run();
+      db.prepare(`
+        INSERT INTO temp.session_retention_candidates (id)
+        SELECT s.id FROM sessions AS s
+        WHERE (
+          (
+            EXISTS (SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM session_files AS sf
+              WHERE sf.session_id = s.id AND sf.mtime_ms >= ?
+            )
+          )
+          OR
+          (
+            NOT EXISTS (SELECT 1 FROM session_files AS sf WHERE sf.session_id = s.id)
+            AND julianday(s.started_at) IS NOT NULL
+            AND julianday(s.started_at) < ?
+          )
+        )
+      `).run(cutoffMs, cutoffJulianDay);
+      const messages = db.prepare(`
+        DELETE FROM messages
+        WHERE session_id IN (SELECT id FROM temp.session_retention_candidates)
+      `).run() as { changes: number };
+      const sessions = db.prepare(`
+        DELETE FROM sessions
+        WHERE id IN (SELECT id FROM temp.session_retention_candidates)
+      `).run() as { changes: number };
+      db.prepare('DELETE FROM temp.session_retention_candidates').run();
+      return { sessionsRemoved: sessions.changes, messagesRemoved: messages.changes };
+    };
+
+    if (typeof db.transaction === 'function') return db.transaction(prune)();
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = prune();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'Session retention pruning and rollback both failed');
+      }
+      throw error;
+    }
+  });
+}
+
 function getSessionFileMetadata(filePath: string): SessionFileMetadata {
   const stat = fs.statSync(filePath);
   return { path: filePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
@@ -353,12 +446,21 @@ function emptyBulkIndexResult(): BulkIndexResult {
   };
 }
 
+function isUsableRetentionCutoff(cutoffMs: number | undefined): cutoffMs is number {
+  return typeof cutoffMs === 'number' && Number.isFinite(cutoffMs) && cutoffMs > 0;
+}
+
 function indexSessionFile(
   dbManager: DatabaseManager,
   file: string,
   result: BulkIndexResult,
   alreadySniffed = false,
+  retentionCutoff?: number,
 ): void {
+  if (isUsableRetentionCutoff(retentionCutoff) && getSessionFileMetadata(file).mtimeMs < retentionCutoff) {
+    result.expiredSkipped = (result.expiredSkipped ?? 0) + 1;
+    return;
+  }
   if (!alreadySniffed && !isSessionFile(file)) {
     result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
     return;
@@ -394,13 +496,14 @@ export function indexAllSessions(
   sessionsDir: string,
   projectDir?: string,
   excludeDirs: readonly string[] = [],
+  retentionCutoff?: number,
 ): BulkIndexResult {
   const files = getSessionFiles(sessionsDir, projectDir, excludeDirs);
   const result = emptyBulkIndexResult();
 
   for (const file of files) {
     try {
-      indexSessionFile(dbManager, file, result);
+      indexSessionFile(dbManager, file, result, false, retentionCutoff);
     } catch (err) {
       result.errors.push(`Error indexing ${file}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -432,18 +535,24 @@ export function indexChangedSessions(
   // are indexed on the very next startup instead of waiting behind old
   // historical files that fill the per-startup cap in filesystem order.
   const changed: SessionFileMetadata[] = [];
+  const retentionCutoff = isUsableRetentionCutoff(options.retentionCutoffMs) ? options.retentionCutoffMs : undefined;
   for (const file of files) {
-    if (!isSessionFile(file)) {
-      result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
-      continue;
-    }
     try {
-      const metadata = getSessionFileMetadata(file);
-      if (storedSessionFileMatches(dbManager, metadata)) {
+      const metadata = retentionCutoff === undefined ? undefined : getSessionFileMetadata(file);
+      if (metadata && retentionCutoff !== undefined && metadata.mtimeMs < retentionCutoff) {
+        result.expiredSkipped = (result.expiredSkipped ?? 0) + 1;
+        continue;
+      }
+      if (!isSessionFile(file)) {
+        result.nonSessionSkipped = (result.nonSessionSkipped ?? 0) + 1;
+        continue;
+      }
+      const eligibleMetadata = metadata ?? getSessionFileMetadata(file);
+      if (storedSessionFileMatches(dbManager, eligibleMetadata)) {
         result.sessionsSkipped++;
         continue;
       }
-      changed.push(metadata);
+      changed.push(eligibleMetadata);
     } catch (err) {
       result.errors.push(`Error indexing ${file}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -497,16 +606,36 @@ export function needsBackfill(
   sessionsDir: string,
   now = new Date(),
   excludeDirs: readonly string[] = [],
+  retentionCutoffMs?: number,
 ): boolean {
   const db = dbManager.getDb();
-  const files = getSessionFiles(sessionsDir, undefined, excludeDirs).filter(isSessionFile);
+  const files = getSessionFiles(sessionsDir, undefined, excludeDirs);
+  const retentionCutoff = isUsableRetentionCutoff(retentionCutoffMs) ? retentionCutoffMs : undefined;
+
+  if (retentionCutoff !== undefined) {
+    let eligibleFiles = 0;
+    for (const file of files) {
+      try {
+        const metadata = getSessionFileMetadata(file);
+        if (metadata.mtimeMs < retentionCutoff || !isSessionFile(file)) continue;
+        eligibleFiles++;
+        if (!storedSessionFileMatches(dbManager, metadata)) return true;
+      } catch {
+        return true;
+      }
+    }
+    if (eligibleFiles === 0) return false;
+    return !isRecentBackfillTimestamp(getLastBackfillTimestamp(dbManager), now.getTime());
+  }
+
+  const sessionFiles = files.filter(isSessionFile);
   const indexed = db.prepare('SELECT COUNT(*) as count FROM sessions').get() as { count: number };
 
-  if (files.length > indexed.count) {
+  if (sessionFiles.length > indexed.count) {
     return true;
   }
 
-  for (const file of files) {
+  for (const file of sessionFiles) {
     try {
       const metadata = getSessionFileMetadata(file);
       if (storedSessionFileMatches(dbManager, metadata)) continue;

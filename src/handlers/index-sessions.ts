@@ -2,16 +2,18 @@
  * Index sessions command — /memory-index-sessions imports past sessions into SQLite.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DatabaseManager } from '../store/db.js';
-import { indexAllSessions, getSessionStats } from '../store/session-indexer.js';
+import { indexAllSessions, getSessionStats, retentionCutoffMs } from '../store/session-indexer.js';
 import { getSessionFiles, isSessionFile } from '../store/session-parser.js';
 import { AGENT_ROOT } from '../paths.js';
 
 export interface IndexSessionsCommandOptions {
   sessionsDir: string;
   excludeDirs: readonly string[];
+  sessionRetentionDays?: number;
 }
 
 export function registerIndexSessionsCommand(pi: ExtensionAPI, options: IndexSessionsCommandOptions): void {
@@ -23,19 +25,31 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, options: IndexSes
       ctx.ui.notify('🔍 Scanning session directories...', 'info');
 
       try {
+        const cutoffMs = retentionCutoffMs(options.sessionRetentionDays);
         const files = getSessionFiles(sessionsDir, undefined, excludeDirs);
-        const sessionFiles = files.filter(isSessionFile);
+        const eligibleFiles = cutoffMs > 0 ? files.filter((file) => {
+          try {
+            return Math.trunc(fs.statSync(file).mtimeMs) >= cutoffMs;
+          } catch {
+            return true;
+          }
+        }) : files;
+        const sessionFiles = eligibleFiles.filter(isSessionFile);
         const projectDirs = new Set(sessionFiles.flatMap((file) => {
           const relative = path.relative(sessionsDir, file);
           return relative.includes(path.sep) ? [relative.split(path.sep)[0]] : [];
         }));
-        const nonSessionFiles = files.length - sessionFiles.length;
+        const expiredFiles = files.length - eligibleFiles.length;
+        const nonSessionFiles = eligibleFiles.length - sessionFiles.length;
         const nonSessionSuffix = nonSessionFiles > 0
           ? ` (${nonSessionFiles} non-session files will be skipped)`
           : '';
+        const expiredSuffix = expiredFiles > 0
+          ? ` (${expiredFiles} expired files will be skipped)`
+          : '';
 
         ctx.ui.notify(
-          `📁 Found ${sessionFiles.length} session files across ${projectDirs.size} projects${nonSessionSuffix}\n⏳ Indexing...`,
+          `📁 Found ${sessionFiles.length} session files across ${projectDirs.size} projects${nonSessionSuffix}${expiredSuffix}\n⏳ Indexing...`,
           'info',
         );
 
@@ -43,7 +57,7 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, options: IndexSes
         const dbManager = new DatabaseManager(memoryDir);
 
         try {
-          const result = indexAllSessions(dbManager, sessionsDir, undefined, excludeDirs);
+          const result = indexAllSessions(dbManager, sessionsDir, undefined, excludeDirs, cutoffMs);
           const stats = getSessionStats(dbManager);
 
           let output = `\n✅ Session indexing complete!\n\n`;
@@ -53,7 +67,10 @@ export function registerIndexSessionsCommand(pi: ExtensionAPI, options: IndexSes
           output += `├─ Sessions skipped (already indexed): ${result.sessionsSkipped}\n`;
           output += `├─ Messages indexed: ${result.messagesIndexed}\n`;
           if (result.nonSessionSkipped) {
-            output += `└─ Non-session files skipped: ${result.nonSessionSkipped}\n`;
+            output += `├─ Non-session files skipped: ${result.nonSessionSkipped}\n`;
+          }
+          if (result.expiredSkipped) {
+            output += `├─ Expired files skipped: ${result.expiredSkipped}\n`;
           }
 
           if (stats.projects.length > 0) {

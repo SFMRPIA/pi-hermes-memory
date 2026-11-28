@@ -45,6 +45,23 @@ describe("loadConfig", () => {
     assert.strictEqual(config.quickCheckOnOpen, true);
     assert.strictEqual(config.skillsEnabled, true);
     assert.deepStrictEqual(config.sessionIndexExclude, []);
+    assert.strictEqual(config.sessionRetentionDays, 0);
+  });
+
+  it("accepts only finite non-negative session retention days", () => {
+    fs.mkdirSync(path.dirname(TEST_CONFIG_PATH), { recursive: true });
+    for (const days of [0, 0.5, 30]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ sessionRetentionDays: days }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).sessionRetentionDays, days);
+    }
+
+    for (const value of [null, "30", -1]) {
+      fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({ sessionRetentionDays: value }));
+      assert.strictEqual(loadConfig(TEST_CONFIG_PATH).sessionRetentionDays, 0);
+    }
+
+    fs.writeFileSync(TEST_CONFIG_PATH, '{"sessionRetentionDays":1e400}');
+    assert.strictEqual(loadConfig(TEST_CONFIG_PATH).sessionRetentionDays, 0);
   });
 
   it("accepts non-positive finite compact flush timeouts as disabled values", () => {

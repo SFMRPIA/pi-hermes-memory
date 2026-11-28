@@ -53,6 +53,9 @@ export const DEFAULT_CONSOLIDATION_COOLDOWN_MS = 15000;
 export const DEFAULT_FAILURE_INJECTION_MAX_AGE_DAYS = 7;
 export const DEFAULT_FAILURE_INJECTION_MAX_ENTRIES = 5;
 
+// ─── Historical session-index retention ───
+export const DEFAULT_SESSION_RETENTION_DAYS = 0;
+
 // ─── Vault (Obsidian-style long-term memory) ───
 export const DEFAULT_VAULT_PROMOTE_THRESHOLD = 0.67;
 export const DEFAULT_VAULT_DAILY_NOTES = true;

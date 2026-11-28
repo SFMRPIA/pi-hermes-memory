@@ -21,6 +21,7 @@ import {
   DEFAULT_VAULT_PROMOTE_THRESHOLD,
   DEFAULT_VAULT_DAILY_NOTES,
   DEFAULT_VAULT_RETENTION_DAYS,
+  DEFAULT_SESSION_RETENTION_DAYS,
   DEFAULT_MEMORY_SEARCH_RECENCY_WEIGHT,
 } from "./constants.js";
 import { AGENT_ROOT, normalizeConfiguredMemoryDir, normalizeProjectsMemoryDir } from "./paths.js";
@@ -83,6 +84,7 @@ const DEFAULT_CONFIG: MemoryConfig = {
   projectsMemoryDir: DEFAULT_PROJECTS_MEMORY_DIR,
   sessionSearch: { variant: "legacy" },
   sessionIndexExclude: [],
+  sessionRetentionDays: DEFAULT_SESSION_RETENTION_DAYS,
   quickCheckOnOpen: true,
 };
 
@@ -161,6 +163,11 @@ export function loadConfig(configPath = DEFAULT_CONFIG_PATH): MemoryConfig {
         if (rejected.length > 0) {
           console.warn(`⚠️ Ignoring invalid sessionIndexExclude entries: ${JSON.stringify(rejected)}`);
         }
+      }
+      if (typeof parsed.sessionRetentionDays === "number"
+        && Number.isFinite(parsed.sessionRetentionDays)
+        && parsed.sessionRetentionDays >= 0) {
+        config.sessionRetentionDays = parsed.sessionRetentionDays;
       }
       if (typeof parsed.consolidationChunking === "boolean") {
         config.consolidationChunking = parsed.consolidationChunking;

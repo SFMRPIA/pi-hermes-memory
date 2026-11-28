@@ -113,14 +113,18 @@ describe('session backfill handler', () => {
     const state: SessionBackfillState = { inProgress: false, promise: null };
     const callbacks: (() => void)[] = [];
     const notifications: { message: string; level: string }[] = [];
-    let preflightExclusions: string[] | undefined;
+    let preflightExclusions: readonly string[] | undefined;
+    let preflightCutoff: number | undefined;
     let indexingOptions: unknown;
+    const retentionCutoffMs = Date.parse('2026-05-01T00:00:00Z');
 
     const scheduled = scheduleSessionBackfill(dbManager, sessionsDir, {
       state,
       sessionIndexExclude: ['temp-*'],
-      needsBackfillFn: (_db, _sessionsDir, _now, excludeDirs) => {
+      retentionCutoffMs,
+      needsBackfillFn: (_db, _sessionsDir, _now, excludeDirs, cutoff) => {
         preflightExclusions = excludeDirs;
+        preflightCutoff = cutoff;
         return true;
       },
       indexSessionsFn: (_db, _sessionsDir, options) => {
@@ -144,12 +148,14 @@ describe('session backfill handler', () => {
 
     assert.equal(scheduled, true);
     assert.deepStrictEqual(preflightExclusions, ['temp-*']);
+    assert.equal(preflightCutoff, retentionCutoffMs);
     const promise = state.promise;
     assert.ok(promise);
     callbacks[0]();
     await promise;
 
-    assert.deepStrictEqual((indexingOptions as { excludeDirs?: string[] }).excludeDirs, ['temp-*']);
+    assert.deepStrictEqual((indexingOptions as { excludeDirs?: readonly string[] }).excludeDirs, ['temp-*']);
+    assert.equal((indexingOptions as { retentionCutoffMs?: number }).retentionCutoffMs, retentionCutoffMs);
     assert.match(notifications[0].message, /Non-session files skipped: 1/);
   });
 

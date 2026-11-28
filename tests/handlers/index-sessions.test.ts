@@ -57,3 +57,58 @@ it('uses filtered shared discovery for command progress and reports non-session 
   assert.match(notifications.at(-1)!.message, /Non-session files skipped: 1/);
   assert.doesNotMatch(notifications.at(-1)!.message, /excluded/);
 });
+
+it('reports expired sessions separately and skips their header probes', async () => {
+  const expiredSession = path.join(sessionsDir, 'project-a', 'expired.jsonl');
+  const parseFailure = path.join(sessionsDir, 'project-a', 'parse-failure.jsonl');
+  const artifact = path.join(sessionsDir, 'project-a', 'helper.jsonl');
+  writeSession(expiredSession, 'expired', '/work/project-a');
+  fs.utimesSync(expiredSession, new Date(Date.now() - 2 * 86_400_000), new Date(Date.now() - 2 * 86_400_000));
+  writeSession(parseFailure, 'parse-failure', '/work/project-a');
+  fs.writeFileSync(artifact, `${JSON.stringify({ type: 'message', id: 'helper' })}\n`);
+
+  let registered: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> } | undefined;
+  const pi = {
+    registerCommand: (_name: string, command: unknown) => {
+      registered = command as typeof registered;
+    },
+  } as unknown as ExtensionAPI;
+  registerIndexSessionsCommand(pi, { sessionsDir, excludeDirs: [], sessionRetentionDays: 1 });
+  assert.ok(registered);
+
+  const notifications: { message: string; level?: string }[] = [];
+  const context = {
+    ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
+  } as unknown as ExtensionCommandContext;
+  const originalOpenSync = fs.openSync;
+  const originalReadFileSync = fs.readFileSync;
+  let expiredHeaderProbes = 0;
+  fs.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+    if (String(args[0]) === expiredSession) {
+      expiredHeaderProbes++;
+      throw new Error('expired file header should not be read');
+    }
+    return Reflect.apply(originalOpenSync, fs, args);
+  }) as typeof fs.openSync;
+  fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+    if (String(args[0]) === parseFailure) throw new Error('injected read failure');
+    return Reflect.apply(originalReadFileSync, fs, args);
+  }) as typeof fs.readFileSync;
+  try {
+    await registered.handler('', context);
+  } finally {
+    fs.openSync = originalOpenSync;
+    fs.readFileSync = originalReadFileSync;
+  }
+
+  assert.strictEqual(expiredHeaderProbes, 0);
+  const progress = notifications[1].message;
+  assert.match(progress, /Found 1 session files across 1 projects/);
+  assert.match(progress, /1 non-session files will be skipped/);
+  assert.match(progress, /1 expired files will be skipped/);
+  const output = notifications.at(-1)!.message;
+  assert.match(output, /Expired files skipped: 1/);
+  assert.match(output, /Non-session files skipped: 1/);
+  assert.match(output, /Errors \(1\):/);
+  assert.match(output, /injected read failure/);
+});

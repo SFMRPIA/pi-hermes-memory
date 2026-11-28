@@ -58,6 +58,8 @@ export interface MemoryConfig {
   sessionSearch?: SessionSearchConfig;
   /** First-level session project directories to exclude by exact name or `*` wildcard. Default: [] */
   sessionIndexExclude?: string[];
+  /** Historical session index retention in days. Default: 0 (disabled). */
+  sessionRetentionDays?: number;
   /** Run a full SQLite quick_check asynchronously after opening. Default: true */
   quickCheckOnOpen?: boolean;
   /** Override model used for child pi -p subprocess LLM calls. Default: unset */
